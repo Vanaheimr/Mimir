@@ -14,7 +14,10 @@ import { attachUploadPanel, uploadsPending } from './uploads.ts';
 
 import { filesPage }    from './pages/files.ts';
 import { notFoundPage } from './pages/notFound.ts';
+import { sharedPage }   from './pages/shared.ts';
+import { sharesPage }   from './pages/shares.ts';
 import { signInPage }   from './pages/signIn.ts';
+import { isPublic }     from './shares/logic.ts';
 
 
 const root = document.getElementById('app');
@@ -46,7 +49,10 @@ const router = new Router({
         { path: '/',         page: startPage  },
         { path: '/signin',   page: signInPage },
         { path: '/files',    page: filesPage  },
-        { path: '/files/*',  page: filesPage  }
+        { path: '/files/*',  page: filesPage  },
+        { path: '/shares',   page: sharesPage },
+        { path: '/s/:token',          page: sharedPage },
+        { path: '/s/:token/*',        page: sharedPage }
     ],
     outlet:       must<HTMLElement>(root, '#page'),
     notFound:     notFoundPage,
@@ -67,6 +73,7 @@ session.subscribe(current => {
     }
 
     render(user, html`
+        <a class="nav-link" href="/shares" title="The links you shared"><i class="fa-solid fa-share-nodes" aria-hidden="true"></i> Shared links</a>
         <span class="user-name" title="${current.login}${current.groups.length > 0 ? ' - in ' + current.groups.join(', ') : ''}">
             <i class="fa-solid fa-user" aria-hidden="true"></i> ${current.login}
         </span>
@@ -101,13 +108,14 @@ window.addEventListener('beforeunload', event => {
 
 
 // Who is signed in, before the first page asks the server for anything
-// else. Nobody: every page but the sign-in page needs somebody.
+// else. Nobody: every page but the sign-in page and the pages of links
+// needs somebody.
 void session.refresh().
          catch(() => null).
          then(current => {
 
              // Only the address: start() draws the page, once.
-             if (current === null && location.pathname !== '/signin')
+             if (current === null && !isPublic(location.pathname))
                  history.replaceState(null, '', signInURL(location.pathname + location.search));
 
              router.start();

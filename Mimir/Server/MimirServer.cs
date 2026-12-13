@@ -102,6 +102,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public TimeProvider?               Clock               { get; init; }
 
+        /// <summary>
+        /// The links for people without a login: none, and kept in memory
+        /// only, unless given.
+        /// </summary>
+        public Shares                      Shares              { get; init; } = new (null);
+
     }
 
 
@@ -279,6 +285,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             MapSession(api);
             MapFiles  (api);
+            MapShares (api);
 
         }
 
@@ -349,10 +356,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             // of the bundle, and answer with 404 on a reload. Below /files
             // every URL is a page: the handler sees no "path" parameter here,
             // and so hands out the stub.
+            //
+            // The same for the page of a link, /s/{token}/photos/2026.jpg, and
+            // the list of a login's links.
             foreach (var method in new[] { HTTPMethod.GET, HTTPMethod.HEAD })
             {
-                web.AddHandler(HTTPPath.Root + "files",            spa.HandleAsync, HTTPMethod: method);
-                web.AddHandler(HTTPPath.Root + "files/{folder..}", spa.HandleAsync, HTTPMethod: method);
+                web.AddHandler(HTTPPath.Root + "files",                    spa.HandleAsync, HTTPMethod: method);
+                web.AddHandler(HTTPPath.Root + "files/{folder..}",         spa.HandleAsync, HTTPMethod: method);
+                web.AddHandler(HTTPPath.Root + "s/{token}",                spa.HandleAsync, HTTPMethod: method);
+                web.AddHandler(HTTPPath.Root + "s/{token}/{folder..}",     spa.HandleAsync, HTTPMethod: method);
+                web.AddHandler(HTTPPath.Root + "shares",                   spa.HandleAsync, HTTPMethod: method);
             }
 
         }

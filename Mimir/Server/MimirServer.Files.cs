@@ -114,6 +114,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 throw new VirtualFileSystemException(VirtualFileSystemError.IsADirectory,
                                                      $"'{path}' is a directory: GET {APIRoot}/v1/list{path} lists it.");
 
+            return await SendFile(Request, view, path, entry, path.ToString()).ConfigureAwait(false);
+
+        }
+
+        #endregion
+
+        #region (private) SendFile(Request, View, Path, Entry, Shown)
+
+        /// <summary>
+        /// A file, as GET and HEAD answer with it: its validators, the
+        /// preconditions, one byte range, and a sandbox around it.
+        /// </summary>
+        /// <param name="Request">The request.</param>
+        /// <param name="View">The view it is read through.</param>
+        /// <param name="Path">Where it is in that view.</param>
+        /// <param name="Entry">What it is - a file.</param>
+        /// <param name="Shown">Its path as the one who asked sees it, for the messages.</param>
+        private async Task<HTTPResponse> SendFile(HTTPRequest     Request,
+                                                  FileSystemView  View,
+                                                  VirtualPath     Path,
+                                                  FileEntry       Entry,
+                                                  String          Shown)
+        {
+
+            var view      = View;
+            var path      = Shown;
+            var entry     = Entry;
             var etag      = entry.ETag!;
             var modified  = FileHTTP.Seconds(entry.LastModified);
             var length    = entry.Length;
@@ -202,7 +229,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             response.Set("Cross-Origin-Resource-Policy",  "same-origin");
 
             if (Request.HTTPMethod == HTTPMethod.GET && count > 0)
-                response.ContentStream = await SliceStream.Open(await view.OpenReadAsync(path, Request.CancellationToken).ConfigureAwait(false),
+                response.ContentStream = await SliceStream.Open(await view.OpenReadAsync(Path, Request.CancellationToken).ConfigureAwait(false),
                                                                 start,
                                                                 count,
                                                                 Request.CancellationToken).ConfigureAwait(false);

@@ -46,6 +46,49 @@ export interface Listing {
     entries?:  Entry[];
 }
 
+/** A link for people without a login, as its login sees it: GET /api/v1/shares. */
+export interface Share {
+    id:        string;
+    /** What it shares, in the login's view. */
+    path:      string;
+    created:   string;
+    /** When it stops working; null for never. */
+    expires:   string | null;
+    /** Whether it asks for a password. */
+    password:  boolean;
+}
+
+/** A share just made: with the token of its link - which the server shows this once. */
+export interface CreatedShare extends Share {
+    token:  string;
+    /** "/s/<token>": the page of the link, on this server. */
+    link:   string;
+}
+
+/** A file or directory below a link: its path relative to what is shared. */
+export interface SharedEntry {
+    name:      string;
+    path:      string;
+    type:      'file' | 'directory';
+    modified:  string;
+    size?:     number;
+    etag?:     string;
+}
+
+/** GET /api/v1/shared/{token}: what a link is - before its password only that it asks for one. */
+export interface SharedInfo {
+    locked:   boolean;
+    expires:  string | null;
+    entry?:   SharedEntry;
+}
+
+/** GET /api/v1/shared/{token}/list/{path}. */
+export interface SharedListing {
+    path:      string;
+    entry:     SharedEntry;
+    entries?:  SharedEntry[];
+}
+
 /** A request the server answered with something other than 2xx. */
 export class ApiError extends Error {
 
@@ -224,6 +267,34 @@ export const api = {
                        request('DELETE', '/files' + encodePath(path) + (recursive ? '?recursive' : '')),
 
     move:          (from: string, to: string, overwrite = false): Promise<Entry> =>
-                       request('POST', '/move', ...json({ from, to, overwrite }))
+                       request('POST', '/move', ...json({ from, to, overwrite })),
+
+    shares:        async (): Promise<Share[]> =>
+                       (await request<{ shares: Share[] }>('GET', '/shares')).shares,
+
+    /** A new link; expires an ISO date or null, password null or "" for none. */
+    createShare:   (path: string, expires: string | null, password: string | null): Promise<CreatedShare> =>
+                       request('POST', '/shares', ...json({ path, expires, password })),
+
+    removeShare:   (id: string): Promise<void> =>
+                       request('DELETE', '/shares/' + encodeURIComponent(id)),
+
+    /** What a visitor without a login does with a link. */
+    shared: {
+
+        info:      (token: string): Promise<SharedInfo> =>
+                       request('GET', '/shared/' + encodeURIComponent(token)),
+
+        list:      (token: string, path: string): Promise<SharedListing> =>
+                       request('GET', '/shared/' + encodeURIComponent(token) + '/list' + encodePath(path)),
+
+        /** The password of a link: a cookie that opens it in this browser. */
+        unlock:    (token: string, password: string): Promise<void> =>
+                       request('POST', '/shared/' + encodeURIComponent(token) + '/unlock', ...json({ password })),
+
+        fileURL:   (token: string, path: string, download = false): string =>
+                       config.apiBase + '/shared/' + encodeURIComponent(token) + '/files' + encodePath(path) + (download ? '?download' : '')
+
+    }
 
 };

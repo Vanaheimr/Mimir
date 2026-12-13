@@ -260,7 +260,7 @@ code {
         color:     var(--muted);
     }
 
-    input {
+    input, select {
         padding:        0.5rem 0.65rem;
         border:         1px solid var(--border);
         border-radius:  6px;
@@ -306,6 +306,15 @@ code {
 
     .user-name {
         color: var(--muted);
+    }
+
+    .nav-link {
+        color:            var(--text);
+        text-decoration:  none;
+
+        &:hover {
+            color: var(--accent);
+        }
     }
 }
 
@@ -509,7 +518,8 @@ code {
     text-align: center;
     color:      var(--muted);
 
-    i {
+    // The big one above the text, not one within it.
+    > i {
         font-size: 2.5rem;
         opacity:   0.6;
     }
@@ -556,8 +566,9 @@ code {
         }
     }
 
-    .topbar .user .user-name {
-        // The icon says who; the name is in its title.
+    .topbar .user .user-name,
+    .topbar .user .nav-link {
+        // The icon says who, or where; the words are in its title.
         font-size: 0;
 
         i {
@@ -797,5 +808,70 @@ code {
 
     &:hover {
         background: rgb(255 255 255 / 0.18);
+    }
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Links for people without a login
+// ---------------------------------------------------------------------------
+
+.share-dialog {
+    width: min(34rem, calc(100vw - 2rem));
+
+    .link-row {
+        display:        flex;
+        gap:            0.5rem;
+        margin-bottom:  1rem;
+
+        .link {
+            flex:           1;
+            min-width:      0;
+            padding:        0.5rem 0.65rem;
+            border:         1px solid var(--border);
+            border-radius:  6px;
+            background:     var(--bg);
+            color:          var(--text);
+            font-family:    $font-mono;
+            font-size:      0.85rem;
+        }
+    }
+}
+
+.shares {
+    h1 {
+        margin:     0 0 0.5rem;
+        font-size:  1.4rem;
+    }
+
+    tr.expired .entry-name {
+        color:            var(--muted);
+        text-decoration:  line-through;
+    }
+}
+
+.shared {
+    &.card h1 {
+        display:      flex;
+        align-items:  center;
+        gap:          0.6rem;
+        word-break:   break-word;
+    }
+
+    .shared-preview {
+        display:        block;
+        max-width:      100%;
+        max-height:     60vh;
+        margin:         1rem 0;
+        border-radius:  $radius;
+    }
+
+    .shared-expiry {
+        margin-top: 1rem;
+    }
+
+    .unlock {
+        max-width: 22rem;
     }
 }

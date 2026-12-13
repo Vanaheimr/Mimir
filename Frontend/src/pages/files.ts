@@ -7,6 +7,7 @@ import { formatAge, formatBytes } from '../format.ts';
 import { html, must, render, type HTMLFragment } from '../html.ts';
 import type { Cleanup, Page, PageContext } from '../router.ts';
 import { session, signInURL } from '../session.ts';
+import { shareDialog } from '../shares/dialog.ts';
 import { enqueueUploads, onUploaded } from '../uploads.ts';
 
 // The file browser: one directory of the virtual file system per page URL,
@@ -180,6 +181,8 @@ class FolderView {
                 <td class="col-modified" title="${modified.toLocaleString()}">${entry.type === 'virtual' ? '' : formatAge(modified)}</td>
                 <td class="col-actions">
                     ${!folder ? html`<a class="icon-button" href="${api.fileURL(entry.path, true)}" download title="Download" aria-label="Download ${entry.name}"><i class="fa-solid fa-download" aria-hidden="true"></i></a>` : ''}
+                    ${entry.canWrite && entry.type !== 'virtual' ? html`
+                        <button type="button" class="icon-button" data-action="share" data-name="${entry.name}" title="Share a link" aria-label="Share ${entry.name}"><i class="fa-solid fa-share-nodes" aria-hidden="true"></i></button>` : ''}
                     ${entry.canRemove ? html`
                         <button type="button" class="icon-button" data-action="rename" data-name="${entry.name}" title="Rename" aria-label="Rename ${entry.name}"><i class="fa-solid fa-pen" aria-hidden="true"></i></button>
                         <button type="button" class="icon-button danger" data-action="delete" data-name="${entry.name}" title="Delete" aria-label="Delete ${entry.name}"><i class="fa-solid fa-trash-can" aria-hidden="true"></i></button>` : ''}
@@ -268,6 +271,7 @@ class FolderView {
             case 'mkdir':    await this.createFolder(); break;
 
             case 'rename':   if (entry) await this.rename(entry); break;
+            case 'share':    if (entry) await this.share(entry);  break;
             case 'delete':   if (entry) await this.remove(entry); break;
 
             case 'preview':
@@ -369,6 +373,19 @@ class FolderView {
 
         if (name !== null && name !== entry.name)
             await this.change(() => api.move(entry.path, joinPath(this.path, name)));
+
+    }
+
+    private async share(entry: Entry): Promise<void> {
+
+        try
+        {
+            await shareDialog(entry);
+        }
+        catch (error)
+        {
+            this.handleUnauthorized(error);
+        }
 
     }
 
