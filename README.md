@@ -13,9 +13,10 @@ repository as a submodule beside Hermod and Styx.
 > **Status: early.** The virtual file system, logins, mounts, the HTTP API
 > — signing in, listing, downloading with ranges, streamed uploads, folders,
 > removing and moving — a file browser on it, an SSH server for the
-> administrators' command line, and links for people without a login are
-> there and tested. WebDAV, SFTP and sync are the next phases. Clients for Windows, macOS and Linux are
-> planned as sister projects.
+> administrators' command line, links for people without a login, and
+> WebDAV with locks are there and tested. SFTP and sync are the next
+> phases. Clients for Windows, macOS and Linux are planned as sister
+> projects.
 
 ## What is where
 
@@ -25,9 +26,11 @@ repository as a submodule beside Hermod and Styx.
 | `Mimir/Storage/` | `IStorage` and its two implementations: `LocalStorage` (a directory on disk, jailed: no link below it is followed, writes are atomic) and `MemoryStorage` (for tests) |
 | `Mimir/Accounts/` | the logins in `users.json`, passwords as PBKDF2 PHC strings via Hermod's `SecurePassword` |
 | `Mimir/Mounts/` | the mounts in `mounts.json`, with grants for a login, `@group` or `*`, read or read-write |
+| `Mimir/Locks/` | `LockTable`: WebDAV's write locks, in memory — the virtual file system checks them for every protocol. See below |
+| `Mimir/WebDAV/` | `IfHeader`, the If header of RFC 4918, parsed |
 | `Mimir/Shares/` | the links for people without a login in `shares.json` — only the hashes of their tokens. See below |
 | `Mimir/SSH/` | `MimirSshServer`: Hermod's SSH server, public keys only, with `SshKeys` — one OpenSSH authorized_keys file per login. See below |
-| `Mimir/Server/` | `MimirServer`: Hermod's HTTP server, the API under `/api` (sessions in `MimirServer.Session.cs`, files in `MimirServer.Files.cs`, links in `MimirServer.Shares.cs`), and the frontend as a single-page application with a strict CSP; `SessionStore`, `LoginThrottle`, and `FileHTTP` for ranges and preconditions |
+| `Mimir/Server/` | `MimirServer`: Hermod's HTTP server, the API under `/api` (sessions in `MimirServer.Session.cs`, files in `MimirServer.Files.cs`, links in `MimirServer.Shares.cs`), WebDAV under `/dav` (`MimirServer.WebDAV.cs`), and the frontend as a single-page application with a strict CSP; `SessionStore`, `LoginThrottle`, and `FileHTTP` for ranges and preconditions |
 | `Frontend/` | the web frontend: TypeScript, SCSS, webpack — no framework. Built by `Mimir.csproj` and embedded into the assembly. See below |
 | `MimirTests/` | NUnit tests of all of the above |
 
@@ -39,7 +42,10 @@ repository as a submodule beside Hermod and Styx.
 - A mount the login may not read does not exist for it — `NotFound`, not
   `AccessDenied`, so its name is not given away.
 - Mount points and `/home` cannot be removed or moved; a move between two
-  storages is refused (`CrossMount`) rather than turned into a copy.
+  storages is refused (`CrossMount`) rather than turned into a copy. A copy
+  goes anywhere.
+- What is locked is changed only with the lock's token, by the login that
+  took the lock — `Locked` (423) for everybody else, over every protocol.
 - A mount whose directory is missing — a disk not mounted — is still listed,
   and answers `Unavailable`.
 - Every request looks up the login and the mounts anew: a grant taken away
@@ -127,6 +133,58 @@ change. Optionally it ends at a time, and asks for a password.
   sign-ins do.
 - An expired link stops working at once, and leaves `shares.json` with the
   next change.
+
+## WebDAV
+
+Below `/dav` the virtual file system is a network drive: RFC 4918, class 1
+and 2, for Windows Explorer, the macOS Finder, Linux file managers, and every
+program that speaks it.
+
+- **Signing in is HTTP Basic**, for every client — with the same throttle as
+  every other sign-in. `OPTIONS` answers without: clients ask it first.
+- **`PROPFIND` to Depth 0 or 1.** Depth: infinity — the whole tree in one
+  answer — is refused with `propfind-finite-depth`, as RFC 4918 allows.
+- **Live properties only**: `resourcetype`, `displayname`,
+  `getcontentlength`, `getcontenttype`, `getetag`, `getlastmodified`,
+  `creationdate`, `supportedlock`, `lockdiscovery`. No dead properties are
+  kept. `PROPPATCH` sets the time of change through Windows'
+  `Win32LastModifiedTime`, takes Windows' other `Win32…` properties and
+  forgets them — Windows takes a refusal for a failed upload — and refuses
+  everything else; all of it, or none.
+- **`PUT`** streams to the disk as the API's does, with `If-Match` and
+  `If-None-Match`; `X-OC-Mtime`, as ownCloud's and Nextcloud's clients send
+  it, sets the time of change. A `PUT` with `Content-Range` is refused.
+- **`COPY` goes anywhere**, files keeping their time of change; **`MOVE`**
+  within a mount or the private directory. A move into another answers `502`
+  — RFC 4918's answer for another repository: the client copies and deletes,
+  where it wants to. `Overwrite: T` replaces a directory as well, with all in
+  it, and only after everything else was checked.
+- **`DELETE`** removes a directory with all in it, as WebDAV has it.
+- `GET` on a directory is a plain page of what is in it, for a browser.
+
+### Locks
+
+`LOCK` and `UNLOCK`, exclusive and shared write locks, Depth 0 or infinity,
+as `LockTable` keeps them — in memory: a restart ends them, as it ends the
+sessions.
+
+- A lock lasts what the client asks for, an hour at most, ten minutes where
+  it does not say; a `LOCK` without a body and with the token in `If`
+  refreshes it. A `LOCK` where nothing is makes an empty file.
+- **A token counts only for the login that took the lock.** Another login
+  that gives it along finds the file locked all the same; `lockdiscovery`
+  shows the lock to everybody, and its token only to its holder.
+- **The virtual file system checks the locks, not WebDAV.** The JSON API,
+  which cannot give a token along, finds what is locked `Locked` (423) — a
+  file somebody has open in Word is not replaced through the file browser;
+  so will SFTP.
+- Depth 0 on a directory keeps what is in it: nothing added to it, nothing
+  taken from it without the token. A file in it may change.
+- A lock does not go along with what it is on: moved away or removed, it
+  ends.
+- The If header (RFC 4918, Section 10.4) is checked as a precondition —
+  tagged and untagged lists, lock tokens, entity tags, `Not` — and gives the
+  tokens along.
 
 ## SSH
 

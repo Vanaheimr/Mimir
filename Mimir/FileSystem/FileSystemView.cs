@@ -34,7 +34,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// or between a mount and "/home", is a copy and a delete - which can fail
     /// halfway, leaving two copies or, worse, half of one - and is refused
     /// with <see cref="VirtualFileSystemError.CrossMount"/> rather than done
-    /// behind the client's back.
+    /// behind the client's back. A copy goes anywhere.
+    /// </para>
+    /// <para>
+    /// What is locked (<see cref="LockTable"/>) is changed only by a view that
+    /// has the lock's token, and only for the login that took the lock - see
+    /// <see cref="WithLockTokens"/>. Every other view, of every protocol, finds
+    /// it <see cref="VirtualFileSystemError.Locked"/>.
     /// </para>
     /// </remarks>
     public sealed class FileSystemView
@@ -73,7 +79,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         private static readonly VirtualPath home = VirtualPath.Root.Combine(VirtualFileSystem.HomeName);
 
-        private readonly VirtualFileSystem fileSystem;
+        private readonly VirtualFileSystem    fileSystem;
+        private readonly IReadOnlySet<String> lockTokens;
 
         #endregion
 
@@ -88,14 +95,30 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #region Constructor(s)
 
-        internal FileSystemView(VirtualFileSystem  FileSystem,
-                                Account            Account)
+        internal FileSystemView(VirtualFileSystem     FileSystem,
+                                Account               Account,
+                                IReadOnlySet<String>? LockTokens = null)
         {
 
             this.fileSystem  = FileSystem;
             this.Account     = Account;
+            this.lockTokens  = LockTokens ?? new HashSet<String>(StringComparer.Ordinal);
 
         }
+
+        #endregion
+
+
+        #region WithLockTokens(Tokens)
+
+        /// <summary>
+        /// The same view, giving the lock tokens along - for what the client
+        /// says it holds the locks of. A token counts only where its lock is
+        /// this login's.
+        /// </summary>
+        public FileSystemView WithLockTokens(IEnumerable<String> Tokens)
+
+            => new (fileSystem, Account, new HashSet<String>(Tokens, StringComparer.Ordinal));
 
         #endregion
 
@@ -193,6 +216,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (stored.IsStorageRoot)
                 throw new VirtualFileSystemException(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
 
+            var isNew = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false) is null;
+
+            RequireUnlocked(stored, Descendants: false, Membership: isNew);
+
             var entry = await Shown(stored, () => stored.Storage.WriteAsync(stored.Inside, Content, Overwrite, CancellationToken)).ConfigureAwait(false);
 
             return Entry(stored, File, entry);
@@ -216,6 +243,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 throw new VirtualFileSystemException(VirtualFileSystemError.AlreadyExists, $"There is something at '{Directory}' already.");
 
             var stored = Writable(target, "make directories");
+
+            RequireUnlocked(stored, Descendants: false, Membership: true);
+
             var entry  = await Shown(stored, () => stored.Storage.CreateDirectoryAsync(stored.Inside, CancellationToken)).ConfigureAwait(false);
 
             return Entry(stored, Directory, entry);
@@ -237,7 +267,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var stored = Removable(Resolve(Path), "remove");
 
+            RequireUnlocked(stored, Descendants: true, Membership: true);
+
             await Shown(stored, async () => { await stored.Storage.DeleteAsync(stored.Inside, Recursive, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+
+            fileSystem.Locks.Release(stored.Storage, stored.Inside);
 
         }
 
@@ -250,10 +284,31 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// the private directory. Only a file replaces another, and only when
         /// it is to overwrite.
         /// </summary>
-        public async ValueTask<FileEntry> MoveAsync(VirtualPath        From,
-                                                    VirtualPath        To,
-                                                    Boolean            Overwrite,
-                                                    CancellationToken  CancellationToken = default)
+        public ValueTask<FileEntry> MoveAsync(VirtualPath        From,
+                                              VirtualPath        To,
+                                              Boolean            Overwrite,
+                                              CancellationToken  CancellationToken = default)
+
+            => Move(From, To, Overwrite, ReplaceAnything: false, CancellationToken);
+
+        /// <summary>
+        /// The file or directory under another path, as WebDAV's MOVE with
+        /// "Overwrite: T" has it: whatever is there - a directory too, with all
+        /// in it - is removed first. Only after everything else has been
+        /// checked: a move that is refused removes nothing.
+        /// </summary>
+        /// <returns>What was moved, at its new path.</returns>
+        public ValueTask<FileEntry> MoveOverAsync(VirtualPath        From,
+                                                  VirtualPath        To,
+                                                  CancellationToken  CancellationToken = default)
+
+            => Move(From, To, Overwrite: true, ReplaceAnything: true, CancellationToken);
+
+        private async ValueTask<FileEntry> Move(VirtualPath        From,
+                                                VirtualPath        To,
+                                                Boolean            Overwrite,
+                                                Boolean            ReplaceAnything,
+                                                CancellationToken  CancellationToken)
         {
 
             var source  = Removable(Resolve(From), "move");
@@ -269,7 +324,29 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                      $"'{From}' and '{To}' are in different places ({source.ShownAt} and {destination.ShownAt}): " +
                                                       "copy, then remove, instead of moving.");
 
+            RequireUnlocked(source,       Descendants: true,  Membership: true);
+            RequireUnlocked(destination,  Descendants: true,  Membership: true);
+
+            if (ReplaceAnything && From != To)
+            {
+
+                if (To.StartsWith(From))
+                    throw new VirtualFileSystemException(VirtualFileSystemError.InvalidPath, $"'{From}' cannot move into itself.");
+
+                if (await Shown(destination, () => destination.Storage.StatAsync(destination.Inside, CancellationToken)).ConfigureAwait(false) is { IsDirectory: true } ||
+                    (await Shown(source, () => source.Storage.StatAsync(source.Inside, CancellationToken)).ConfigureAwait(false))?.IsDirectory == true &&
+                    await destination.Storage.StatAsync(destination.Inside, CancellationToken).ConfigureAwait(false) is not null)
+                {
+                    await Shown(destination, async () => { await destination.Storage.DeleteAsync(destination.Inside, Recursive: true, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+                    fileSystem.Locks.Release(destination.Storage, destination.Inside);
+                }
+
+            }
+
             var entry = await Shown(source, () => source.Storage.MoveAsync(source.Inside, destination.Inside, Overwrite, CancellationToken)).ConfigureAwait(false);
+
+            if (From != To)
+                fileSystem.Locks.Release(source.Storage, source.Inside);
 
             return Entry(destination, To, entry);
 
@@ -277,6 +354,265 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+
+        #region CopyAsync           (From, To, Overwrite, Recursive, ...)
+
+        /// <summary>
+        /// A copy of the file or directory under another path - anywhere, also
+        /// into another mount: a copy that fails halfway leaves the original as
+        /// it was. A directory comes with what is in it only when the copy is
+        /// to be recursive; files keep their time of change.
+        /// </summary>
+        /// <param name="From">What is copied.</param>
+        /// <param name="To">Where the copy goes.</param>
+        /// <param name="Overwrite">Whether what is there already is removed first - a directory with all in it.</param>
+        /// <param name="Recursive">Whether a directory is copied with what is in it, or as an empty one.</param>
+        /// <param name="CancellationToken">Stops the copy where it is.</param>
+        /// <returns>The copy, and whether something was replaced by it.</returns>
+        public async ValueTask<(FileEntry Entry, Boolean Replaced)> CopyAsync(VirtualPath        From,
+                                                                              VirtualPath        To,
+                                                                              Boolean            Overwrite,
+                                                                              Boolean            Recursive,
+                                                                              CancellationToken  CancellationToken = default)
+        {
+
+            if (To.StartsWith(From))
+                throw new VirtualFileSystemException(VirtualFileSystemError.InvalidPath,
+                                                     To == From
+                                                         ? $"'{From}' cannot be copied onto itself."
+                                                         : $"'{From}' cannot be copied into itself.");
+
+            var source  = Resolve(From) switch {
+                              Stored stored  => stored,
+                              _              => throw new VirtualFileSystemException(VirtualFileSystemError.AccessDenied, $"'{From}' is a directory of Mimir's own, and cannot be copied.")
+                          };
+
+            var target  = ResolveForCreate(To, $"copy '{From.Name}' into");
+
+            if (target is Synthetic || target is Stored { IsStorageRoot: true })
+                throw new VirtualFileSystemException(VirtualFileSystemError.AccessDenied, $"'{To}' is {What(target)}, and cannot be replaced.");
+
+            var destination  = Writable(target, "copy things into");
+            var original     = await Shown(source, () => source.Storage.StatAsync(source.Inside, CancellationToken)).ConfigureAwait(false)
+                                   ?? throw NotFound(From);
+            var existing     = await Shown(destination, () => destination.Storage.StatAsync(destination.Inside, CancellationToken)).ConfigureAwait(false);
+
+            if (existing is not null && !Overwrite)
+                throw new VirtualFileSystemException(VirtualFileSystemError.AlreadyExists, $"There is something at '{To}' already.");
+
+            RequireUnlocked(destination, Descendants: true, Membership: true);
+
+            if (existing is not null)
+            {
+                await Shown(destination, async () => { await destination.Storage.DeleteAsync(destination.Inside, Recursive: true, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+                fileSystem.Locks.Release(destination.Storage, destination.Inside);
+            }
+
+            var copy = await CopyStored(source, source.Inside, original, destination, destination.Inside, Recursive, CancellationToken).ConfigureAwait(false);
+
+            return (Entry(destination, To, copy), existing is not null);
+
+        }
+
+        private static async ValueTask<StorageEntry> CopyStored(Stored             Source,
+                                                                VirtualPath        From,
+                                                                StorageEntry       What,
+                                                                Stored             Destination,
+                                                                VirtualPath        To,
+                                                                Boolean            Recursive,
+                                                                CancellationToken  CancellationToken)
+        {
+
+            if (!What.IsDirectory)
+            {
+
+                await using (var content = await Shown(Source, () => Source.Storage.OpenReadAsync(From, CancellationToken)).ConfigureAwait(false))
+                    await Shown(Destination, () => Destination.Storage.WriteAsync(To, content, Overwrite: false, CancellationToken)).ConfigureAwait(false);
+
+                return await Shown(Destination, () => Destination.Storage.SetLastModifiedAsync(To, What.LastModified, CancellationToken)).ConfigureAwait(false);
+
+            }
+
+            var made = await Shown(Destination, () => Destination.Storage.CreateDirectoryAsync(To, CancellationToken)).ConfigureAwait(false);
+
+            if (!Recursive)
+                return made;
+
+            foreach (var child in await Shown(Source, () => Source.Storage.ListAsync(From, CancellationToken)).ConfigureAwait(false))
+                await CopyStored(Source, From.Combine(child.Name), child, Destination, To.Combine(child.Name), Recursive, CancellationToken).ConfigureAwait(false);
+
+            return made;
+
+        }
+
+        #endregion
+
+        #region SetLastModifiedAsync(Path, LastModified, ...)
+
+        /// <summary>
+        /// The file or directory with the given time of its last change - the
+        /// one it had where it came from.
+        /// </summary>
+        public async ValueTask<FileEntry> SetLastModifiedAsync(VirtualPath        Path,
+                                                               DateTimeOffset     LastModified,
+                                                               CancellationToken  CancellationToken = default)
+        {
+
+            var stored = Writable(Resolve(Path), "change");
+
+            RequireUnlocked(stored, Descendants: false, Membership: false);
+
+            var entry = await Shown(stored, () => stored.Storage.SetLastModifiedAsync(stored.Inside, LastModified, CancellationToken)).ConfigureAwait(false);
+
+            return Entry(stored, Path, entry);
+
+        }
+
+        #endregion
+
+        #region CheckMayChange      (Path)
+
+        /// <summary>
+        /// Nothing, where the login may change what is at the path as it is
+        /// now - write there, and give the tokens of the locks on it; the
+        /// reason why not otherwise.
+        /// </summary>
+        public void CheckMayChange(VirtualPath Path)
+        {
+
+            var stored = Writable(Resolve(Path), "change");
+
+            RequireUnlocked(stored, Descendants: false, Membership: false);
+
+        }
+
+        #endregion
+
+
+        #region LocksOn             (Path)
+
+        /// <summary>
+        /// The locks that cover the path: on it, or on a directory above it
+        /// that has everything below locked.
+        /// </summary>
+        public IReadOnlyList<ResourceLock> LocksOn(VirtualPath Path)
+        {
+
+            try
+            {
+                return Resolve(Path) is Stored stored
+                           ? fileSystem.Locks.Covering(stored.Storage, stored.Inside)
+                           : [];
+            }
+            catch (VirtualFileSystemException)
+            {
+                return [];
+            }
+
+        }
+
+        #endregion
+
+        #region LockAsync           (Path, Exclusive, Infinite, Owner, Timeout, ...)
+
+        /// <summary>
+        /// A new lock of this login on the path. Where there is nothing, an
+        /// empty file is made there first (RFC 4918, Section 7.3).
+        /// </summary>
+        /// <returns>The lock, and whether the file was made for it.</returns>
+        public async ValueTask<(ResourceLock Lock, Boolean Created)> LockAsync(VirtualPath        Path,
+                                                                               Boolean            Exclusive,
+                                                                               Boolean            Infinite,
+                                                                               String?            Owner,
+                                                                               TimeSpan           Timeout,
+                                                                               CancellationToken  CancellationToken = default)
+        {
+
+            var created = false;
+
+            if (ResolveForCreate(Path, $"lock '{Path.Name}' in") is Stored stored &&
+                await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false) is null)
+            {
+                await WriteAsync(Path, Stream.Null, Overwrite: false, CancellationToken).ConfigureAwait(false);
+                created = true;
+            }
+
+            var target = Writable(Resolve(Path), "lock things");
+
+            return (fileSystem.Locks.Acquire(target.Storage, target.Inside, Path, Account.Login, Exclusive, Infinite, Owner, Timeout),
+                    created);
+
+        }
+
+        #endregion
+
+        #region RefreshLock         (Path, Token, Timeout)
+
+        /// <summary>
+        /// The lock with the token, lasting anew - where it is this login's and
+        /// covers the path; null otherwise.
+        /// </summary>
+        public ResourceLock? RefreshLock(VirtualPath  Path,
+                                         String       Token,
+                                         TimeSpan     Timeout)
+
+            => LocksOn(Path).Any(held => held.Token == Token)
+                   ? fileSystem.Locks.Refresh(Token, Account.Login, Timeout)
+                   : null;
+
+        #endregion
+
+        #region Unlock              (Path, Token)
+
+        /// <summary>
+        /// The lock with the token ended. It has to cover the path, and to be
+        /// this login's.
+        /// </summary>
+        public void Unlock(VirtualPath  Path,
+                           String       Token)
+        {
+
+            var held = LocksOn(Path).FirstOrDefault(held => held.Token == Token)
+                           ?? throw new VirtualFileSystemException(VirtualFileSystemError.NotFound, $"No lock with that token is on '{Path}'.");
+
+            if (held.Login != Account.Login)
+                throw new VirtualFileSystemException(VirtualFileSystemError.AccessDenied, $"The lock on '{held.Root}' is not yours.");
+
+            fileSystem.Locks.Remove(Token);
+
+        }
+
+        #endregion
+
+
+        #region (private) RequireUnlocked(Stored, Descendants, Membership)
+
+        /// <summary>
+        /// Locked, where a lock is in the way of the change and its token was
+        /// not given, or was given by another login than the one that took it.
+        /// </summary>
+        /// <param name="Stored">What is to change.</param>
+        /// <param name="Descendants">Whether what is below changes too - it is removed or moved.</param>
+        /// <param name="Membership">Whether its directory changes - it is made, removed or moved.</param>
+        private void RequireUnlocked(Stored   Stored,
+                                     Boolean  Descendants,
+                                     Boolean  Membership)
+        {
+
+            var locks       = fileSystem.Locks;
+            var inTheWay    = locks.Covering(Stored.Storage, Stored.Inside).
+                                  Concat(Descendants ? locks.Below     (Stored.Storage, Stored.Inside) : []).
+                                  Concat(Membership  ? locks.OnParentOf(Stored.Storage, Stored.Inside) : []).
+                                  FirstOrDefault(held => held.Login != Account.Login || !lockTokens.Contains(held.Token));
+
+            if (inTheWay is not null)
+                throw VirtualFileSystemException.About(VirtualFileSystemError.Locked,
+                                                       "'{0}' is locked: '{1}' has a lock on '{2}'.",
+                                                       Stored.Path, inTheWay.Login, inTheWay.Root);
+
+        }
+
+        #endregion
 
         #region (private) Resolve(Path) / ResolveForCreate(Path, Doing)
 

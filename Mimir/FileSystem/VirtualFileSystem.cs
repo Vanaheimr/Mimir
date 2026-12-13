@@ -147,6 +147,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public MountTable  Mounts            { get; }
 
+        /// <summary>
+        /// The locks that are held, for every protocol.
+        /// </summary>
+        public LockTable   Locks             { get; }
+
         #endregion
 
         #region Constructor(s)
@@ -157,14 +162,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <param name="DataDirectory">Where the private directories are, and what relative mount directories are relative to.</param>
         /// <param name="Accounts">The logins.</param>
         /// <param name="Mounts">The mounts.</param>
-        public VirtualFileSystem(String      DataDirectory,
-                                 Accounts    Accounts,
-                                 MountTable  Mounts)
+        /// <param name="Clock">What time it is, for the locks - the system's, but for tests.</param>
+        public VirtualFileSystem(String         DataDirectory,
+                                 Accounts       Accounts,
+                                 MountTable     Mounts,
+                                 TimeProvider?  Clock   = null)
         {
 
             this.DataDirectory  = Path.GetFullPath(DataDirectory);
             this.Accounts       = Accounts;
             this.Mounts         = Mounts;
+            this.Locks          = new LockTable(Clock);
 
             homeStorage         = login => new LocalStorage(Path.Combine(HomesDirectory!, login), CreateRoot: true);
             mountStorage        = mount => new LocalStorage(ResolveDirectory(mount.Directory));
@@ -179,14 +187,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <param name="Mounts">The mounts.</param>
         /// <param name="HomeStorage">The private directory of a login, by its name.</param>
         /// <param name="MountStorage">The storage of a mount.</param>
+        /// <param name="Clock">What time it is, for the locks - the system's, but for tests.</param>
         public VirtualFileSystem(Accounts                Accounts,
                                  MountTable              Mounts,
                                  Func<String, IStorage>  HomeStorage,
-                                 Func<Mount,  IStorage>  MountStorage)
+                                 Func<Mount,  IStorage>  MountStorage,
+                                 TimeProvider?           Clock         = null)
         {
 
             this.Accounts       = Accounts;
             this.Mounts         = Mounts;
+            this.Locks          = new LockTable(Clock);
             this.homeStorage    = HomeStorage;
             this.mountStorage   = MountStorage;
 

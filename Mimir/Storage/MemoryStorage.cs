@@ -248,6 +248,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
+        #region SetLastModifiedAsync(Path, LastModified, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<StorageEntry> SetLastModifiedAsync(VirtualPath        Path,
+                                                            DateTimeOffset     LastModified,
+                                                            CancellationToken  CancellationToken = default)
+
+            => Locked(() => {
+
+                   var node = Find(Path) ?? throw NotFound(Path);
+
+                   node.LastModified = LastModified;
+
+                   return node.Entry();
+
+               });
+
+        #endregion
+
+
         #region (private) Find(Path) / ParentOf(Path, Doing) / WritableTarget(File, Overwrite)
 
         private Node? Find(VirtualPath Path)

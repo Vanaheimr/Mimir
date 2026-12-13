@@ -242,29 +242,58 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (Request.Authorization is HTTPBasicAuthentication basic)
             {
 
-                var address = RemoteAddress(Request);
+                if (SignInBasic(Request, basic, Unauthorized, out var account) is HTTPResponse refused)
+                    return refused;
 
-                if (throttle.IsBlocked(address, out var retryAfter))
-                    return TooManyAttempts(Request, retryAfter);
-
-                if (CheckBasic(basic.Username, basic.Password) is not Account account)
-                {
-
-                    throttle.Failed(address);
-                    Options.Logger.Log(LogLevel.Warning, $"HTTP Basic as '{Printable(basic.Username)}' from {address} failed: wrong login or password.");
-
-                    return Unauthorized(Request, "Wrong login or password.");
-
-                }
-
-                throttle.Succeeded(address);
-
-                Who = new Authenticated(account, null);
+                Who = new Authenticated(account!, null);
                 return null;
 
             }
 
             return Unauthorized(Request, "Sign in first: POST /api/v1/session, or HTTP Basic.");
+
+        }
+
+        #endregion
+
+        #region (private) SignInBasic(Request, Basic, Refused, out Account)
+
+        /// <summary>
+        /// The login of HTTP Basic credentials - null with the Account set, or
+        /// the answer to send instead: wrong passwords count against the
+        /// address, as at every sign-in.
+        /// </summary>
+        /// <param name="Request">The request.</param>
+        /// <param name="Basic">Its credentials.</param>
+        /// <param name="Refused">The answer to a wrong login or password, with the message.</param>
+        /// <param name="Account">The login.</param>
+        private HTTPResponse? SignInBasic(HTTPRequest                              Request,
+                                          HTTPBasicAuthentication                  Basic,
+                                          Func<HTTPRequest, String, HTTPResponse>  Refused,
+                                          out Account?                             Account)
+        {
+
+            Account = null;
+
+            var address = RemoteAddress(Request);
+
+            if (throttle.IsBlocked(address, out var retryAfter))
+                return TooManyAttempts(Request, retryAfter);
+
+            if (CheckBasic(Basic.Username, Basic.Password) is not Account account)
+            {
+
+                throttle.Failed(address);
+                Options.Logger.Log(LogLevel.Warning, $"HTTP Basic as '{Printable(Basic.Username)}' from {address} failed: wrong login or password.");
+
+                return Refused(Request, "Wrong login or password.");
+
+            }
+
+            throttle.Succeeded(address);
+
+            Account = account;
+            return null;
 
         }
 
@@ -438,6 +467,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                          VirtualFileSystemError.AccessDenied   => HTTPStatusCode.Forbidden,
                          VirtualFileSystemError.InvalidPath    => HTTPStatusCode.BadRequest,
                          VirtualFileSystemError.Unavailable    => HTTPStatusCode.ServiceUnavailable,
+                         VirtualFileSystemError.Locked         => HTTPStatusCode.Locked,
                          _                                     => HTTPStatusCode.Conflict
                      },
                      Exception.Error.ToString(),

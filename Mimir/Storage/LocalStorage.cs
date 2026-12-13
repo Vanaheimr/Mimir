@@ -397,6 +397,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
+        #region SetLastModifiedAsync(Path, LastModified, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<StorageEntry> SetLastModifiedAsync(VirtualPath        Path,
+                                                            DateTimeOffset     LastModified,
+                                                            CancellationToken  CancellationToken = default)
+
+            => Run(Path, () => {
+
+                   var physical = Physical(Path);
+
+                   if (Directory.Exists(physical))
+                       Directory.SetLastWriteTimeUtc(physical, LastModified.UtcDateTime);
+
+                   else if (File.Exists(physical))
+                       File.SetLastWriteTimeUtc(physical, LastModified.UtcDateTime);
+
+                   else
+                       throw NotFound(Path);
+
+                   return Stat(Path, physical)!;
+
+               });
+
+        #endregion
+
+
         #region (private) Physical(Path)
 
         /// <summary>

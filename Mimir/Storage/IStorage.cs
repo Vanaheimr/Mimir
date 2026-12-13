@@ -118,6 +118,14 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                                    Boolean      Overwrite,
                                                                    CancellationToken  CancellationToken = default);
 
+        /// <summary>
+        /// The file or directory, with the given time of its last change - as
+        /// the client had it, for a copy that is to keep it.
+        /// </summary>
+        ValueTask<StorageEntry>               SetLastModifiedAsync(VirtualPath     Path,
+                                                                   DateTimeOffset  LastModified,
+                                                                   CancellationToken  CancellationToken = default);
+
     }
 
 }

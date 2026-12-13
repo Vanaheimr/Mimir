@@ -5,7 +5,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { encodePath, joinPath, nameOf, parentOf, segmentsOf } from '../src/api/paths.ts';
+import { encodePath, joinPath, nameOf, parentOf, segmentsOf, webdavAddress } from '../src/api/paths.ts';
 
 
 describe('encodePath', () => {
@@ -45,6 +45,15 @@ describe('joinPath, parentOf, nameOf', () => {
         assert.equal(nameOf('/home/a.txt'),    'a.txt');
         assert.equal(nameOf('/'),              '');
         assert.deepEqual(segmentsOf('/a/b'),   ['a', 'b']);
+    });
+
+});
+
+describe('webdavAddress', () => {
+
+    it('is below /dav, with a slash at its end', () => {
+        assert.equal(webdavAddress('https://files.example.org', '/'),                 'https://files.example.org/dav/');
+        assert.equal(webdavAddress('https://files.example.org', '/shared/a b#c'),    'https://files.example.org/dav/shared/a%20b%23c/');
     });
 
 });

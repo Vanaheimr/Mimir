@@ -30,3 +30,11 @@ export function parentOf(path: string): string {
 export function nameOf(path: string): string {
     return segmentsOf(path).at(-1) ?? '';
 }
+
+/**
+ * Where a folder is over WebDAV, as a network drive is given it: below
+ * "/dav" of this server, with a '/' at its end.
+ */
+export function webdavAddress(origin: string, path: string): string {
+    return `${origin}/dav${encodePath(path)}/`;
+}

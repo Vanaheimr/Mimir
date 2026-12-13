@@ -525,6 +525,20 @@ code {
     }
 }
 
+.dav-hint {
+    display:      flex;
+    flex-wrap:    wrap;
+    align-items:  center;
+    gap:          0.4rem;
+    margin:       0.8rem 0 0;
+    font-size:    0.85rem;
+
+    code {
+        user-select:  all;
+        word-break:   break-all;
+    }
+}
+
 .drop-hint {
     position:        absolute;
     inset:           0;

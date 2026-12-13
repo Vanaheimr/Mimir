@@ -86,7 +86,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// "not found": a sync client told that a folder vanished deletes its
         /// copy of it.
         /// </summary>
-        Unavailable
+        Unavailable,
+
+        /// <summary>
+        /// Somebody locked it - a WebDAV client that has it open - and the lock
+        /// token was not given along.
+        /// </summary>
+        Locked
 
     }
 

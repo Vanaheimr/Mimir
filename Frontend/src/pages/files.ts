@@ -1,5 +1,5 @@
 import { api, ApiError, type Entry, type Listing } from '../api/client.ts';
-import { joinPath, nameOf, parentOf } from '../api/paths.ts';
+import { joinPath, nameOf, parentOf, webdavAddress } from '../api/paths.ts';
 import { breadcrumbs, browserURL, checkName, iconFor, isFolder, pathFromBrowserURL, previewKind, sortEntries, stemLength,
          type SortDirection, type SortKey } from '../browser/logic.ts';
 import { ask, prompt } from '../dialog.ts';
@@ -77,6 +77,11 @@ class FolderView {
                 </div>
                 <div class="listing" aria-live="polite"><p class="muted loading">Loading …</p></div>
                 <div class="drop-hint" hidden><i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Drop to upload into <strong>${nameOf(this.path) || 'this folder'}</strong></div>
+                <p class="dav-hint muted">
+                    <i class="fa-solid fa-network-wired" aria-hidden="true"></i> As a network drive, over WebDAV:
+                    <code>${webdavAddress(location.origin, this.path)}</code>
+                    <button type="button" class="icon-button" data-action="copy-dav" title="Copy the address" aria-label="Copy the WebDAV address"><i class="fa-regular fa-copy" aria-hidden="true"></i></button>
+                </p>
             </section>
         `);
 
@@ -273,6 +278,8 @@ class FolderView {
             case 'rename':   if (entry) await this.rename(entry); break;
             case 'share':    if (entry) await this.share(entry);  break;
             case 'delete':   if (entry) await this.remove(entry); break;
+
+            case 'copy-dav': await copyText(must<HTMLElement>(this.root, '.dav-hint code'), action); break;
 
             case 'preview':
 
@@ -546,6 +553,29 @@ class FolderView {
 
         return true;
 
+    }
+
+}
+
+/**
+ * The text of the element to the clipboard - or, where the browser does
+ * not let the page have one (plain HTTP from another machine), selected
+ * for Ctrl+C. The button says which.
+ */
+async function copyText(element: HTMLElement, button: HTMLElement): Promise<void> {
+
+    try
+    {
+        await navigator.clipboard.writeText(element.textContent ?? '');
+        button.title = 'Copied';
+    }
+    catch
+    {
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        window.getSelection()?.removeAllRanges();
+        window.getSelection()?.addRange(range);
+        button.title = 'Selected: Ctrl+C copies it';
     }
 
 }

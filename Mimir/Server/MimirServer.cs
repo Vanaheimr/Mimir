@@ -256,6 +256,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var server       = new MimirServer(Options, httpServer, content.Description);
 
             server.MapAPI();
+            server.MapWebDAV();
             server.MapFrontend(content);
 
             Options.Logger.Log(LogLevel.Info, $"HTTP{(certificate is not null ? "S" : "")} on port {server.Port}, frontend from {content.Description}");
