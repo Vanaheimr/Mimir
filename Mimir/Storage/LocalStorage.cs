@@ -1,0 +1,531 @@
+/*
+ * Copyright (c) 2010-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of Vanaheimr Mimir <https://www.github.com/Vanaheimr/Mimir>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+namespace org.GraphDefined.Vanaheimr.Mimir
+{
+
+    /// <summary>
+    /// A directory on a disk of the server, and nothing outside it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The paths coming in cannot climb ("..", see <see cref="VirtualPath"/>),
+    /// so what is left to lead out of the directory is a link inside it: a
+    /// symbolic link, a junction, any reparse point. Those are neither listed
+    /// nor followed - not even ones that point back inside, because whether
+    /// one does is a question asked again on every access, and answered
+    /// differently the moment somebody changes the link. The directory itself
+    /// may well be a link: where it points is the administrator's choice.
+    /// </para>
+    /// <para>
+    /// A file is written next to where it belongs under a name of Mimir's own
+    /// and renamed over it once the last byte is on the disk, so that nobody
+    /// ever reads half an upload, and a broken one leaves the old file as it
+    /// was.
+    /// </para>
+    /// <para>
+    /// Hidden files are listed - a sync client wants its .gitignore - but
+    /// files with the system attribute are not: on the root of a Windows drive
+    /// those are "System Volume Information" and "$RECYCLE.BIN", which nobody
+    /// may read anyway. Names <see cref="VirtualPath.IsValidName"/> refuses -
+    /// made by something other than Mimir - are not listed either, since no
+    /// path could name them.
+    /// </para>
+    /// </remarks>
+    public sealed class LocalStorage : IStorage
+    {
+
+        #region Data
+
+        private const Int32 bufferSize = 81920;
+
+        private static readonly EnumerationOptions listing = new() {
+                                                                 AttributesToSkip          = FileAttributes.System,
+                                                                 IgnoreInaccessible        = true,
+                                                                 RecurseSubdirectories     = false,
+                                                                 ReturnSpecialDirectories  = false
+                                                             };
+
+        #endregion
+
+        #region Properties
+
+        /// <summary>
+        /// The directory, as a full path.
+        /// </summary>
+        public String   RootDirectory    { get; }
+
+        /// <summary>
+        /// Whether the directory is made when it is not there - for the private
+        /// directory of a login, which nobody makes by hand. Never for a mount:
+        /// a disk that is not mounted would otherwise be replaced, silently, by
+        /// an empty directory on the disk below it.
+        /// </summary>
+        public Boolean  CreateRoot       { get; }
+
+        /// <inheritdoc/>
+        public String   Description
+            => RootDirectory;
+
+        /// <inheritdoc/>
+        public Boolean  IsAvailable
+            => CreateRoot || Directory.Exists(RootDirectory);
+
+        #endregion
+
+        #region Constructor(s)
+
+        /// <summary>
+        /// The given directory.
+        /// </summary>
+        /// <param name="RootDirectory">The directory.</param>
+        /// <param name="CreateRoot">Whether to make it when it is not there.</param>
+        public LocalStorage(String   RootDirectory,
+                            Boolean  CreateRoot   = false)
+        {
+
+            this.RootDirectory  = Path.GetFullPath(RootDirectory);
+            this.CreateRoot     = CreateRoot;
+
+        }
+
+        #endregion
+
+
+        #region StatAsync           (Path, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<StorageEntry?> StatAsync(VirtualPath        Path,
+                                                  CancellationToken  CancellationToken = default)
+
+            => Run(Path, () => Stat(Path, Physical(Path)));
+
+        #endregion
+
+        #region ListAsync           (Directory, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<IReadOnlyList<StorageEntry>> ListAsync(VirtualPath        Directory,
+                                                                CancellationToken  CancellationToken = default)
+
+            => Run<IReadOnlyList<StorageEntry>>(Directory, () => {
+
+                   var physical = Physical(Directory);
+
+                   if (!System.IO.Directory.Exists(physical))
+                       throw File.Exists(physical)
+                                 ? Error(VirtualFileSystemError.NotADirectory, $"'{Directory}' is a file, not a directory.")
+                                 : NotFound(Directory);
+
+                   var entries = new List<StorageEntry>();
+
+                   foreach (var info in new DirectoryInfo(physical).EnumerateFileSystemInfos("*", listing))
+                   {
+
+                       if (info.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                           !VirtualPath.IsValidName(info.Name, out _))
+                           continue;
+
+                       entries.Add(Entry(info.Name, info));
+
+                   }
+
+                   return entries;
+
+               });
+
+        #endregion
+
+        #region OpenReadAsync       (File, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<Stream> OpenReadAsync(VirtualPath        File,
+                                               CancellationToken  CancellationToken = default)
+
+            => Run<Stream>(File, () => {
+
+                   var physical = Physical(File);
+
+                   if (Directory.Exists(physical))
+                       throw Error(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+
+                   if (!System.IO.File.Exists(physical))
+                       throw NotFound(File);
+
+                   // ReadWrite and Delete: a download does not keep anybody
+                   // from replacing the file, which renames over it, while it
+                   // runs - the download simply goes on reading the old one.
+                   return new FileStream(physical,
+                                         FileMode.Open,
+                                         FileAccess.Read,
+                                         FileShare.ReadWrite | FileShare.Delete,
+                                         bufferSize,
+                                         FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+               });
+
+        #endregion
+
+        #region WriteAsync          (File, Content, Overwrite, ...)
+
+        /// <inheritdoc/>
+        public async ValueTask<StorageEntry> WriteAsync(VirtualPath        File,
+                                                        Stream             Content,
+                                                        Boolean            Overwrite,
+                                                        CancellationToken  CancellationToken = default)
+        {
+
+            String? temporary = null;
+
+            try
+            {
+
+                if (File.IsRoot)
+                    throw Error(VirtualFileSystemError.IsADirectory, "The root is a directory, not a file.");
+
+                var target  = Physical(File);
+                var parent  = Path.GetDirectoryName(target)!;
+
+                if (!Directory.Exists(parent))
+                    throw System.IO.File.Exists(parent)
+                              ? Error(VirtualFileSystemError.NotADirectory, $"'{File.Parent}' is a file, not a directory.")
+                              : Error(VirtualFileSystemError.ParentMissing, $"There is no directory '{File.Parent}' to write '{File.Name}' into.");
+
+                if (Directory.Exists(target))
+                    throw Error(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+
+                if (!Overwrite && System.IO.File.Exists(target))
+                    throw AlreadyExists(File);
+
+                temporary = Path.Join(parent, $"{VirtualPath.ReservedPrefix}{Guid.NewGuid():N}.part");
+
+                await using (var stream = new FileStream(temporary,
+                                                         FileMode.CreateNew,
+                                                         FileAccess.Write,
+                                                         FileShare.None,
+                                                         bufferSize,
+                                                         FileOptions.Asynchronous))
+                {
+
+                    await Content.CopyToAsync(stream, bufferSize, CancellationToken).ConfigureAwait(false);
+                    await stream. FlushAsync (CancellationToken).ConfigureAwait(false);
+
+                    // On the disk, not only in the operating system's cache,
+                    // before the rename makes it the file: a power cut after the
+                    // rename must not leave an empty file where a good one was.
+                    stream.Flush(flushToDisk: true);
+
+                }
+
+                try
+                {
+                    System.IO.File.Move(temporary, target, Overwrite);
+                }
+                catch (IOException) when (!Overwrite && System.IO.File.Exists(target))
+                {
+                    // Somebody else was quicker since the look above.
+                    throw AlreadyExists(File);
+                }
+
+                temporary = null;
+
+                return Stat(File, target)!;
+
+            }
+            catch (Exception e) when (Translate(File, e) is VirtualFileSystemException translated)
+            {
+                throw translated;
+            }
+            finally
+            {
+
+                if (temporary is not null)
+                {
+                    try
+                    {
+                        System.IO.File.Delete(temporary);
+                    }
+                    catch
+                    {
+                        // A leftover with a name nobody sees; better than an
+                        // exception that hides the one that matters.
+                    }
+                }
+
+            }
+
+        }
+
+        #endregion
+
+        #region CreateDirectoryAsync(Directory, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<StorageEntry> CreateDirectoryAsync(VirtualPath        Directory,
+                                                            CancellationToken  CancellationToken = default)
+
+            => Run(Directory, () => {
+
+                   var physical = Physical(Directory);
+
+                   if (Directory.IsRoot || System.IO.Directory.Exists(physical) || File.Exists(physical))
+                       throw AlreadyExists(Directory);
+
+                   var parent = Path.GetDirectoryName(physical)!;
+
+                   if (!System.IO.Directory.Exists(parent))
+                       throw File.Exists(parent)
+                                 ? Error(VirtualFileSystemError.NotADirectory, $"'{Directory.Parent}' is a file, not a directory.")
+                                 : Error(VirtualFileSystemError.ParentMissing, $"There is no directory '{Directory.Parent}' to make '{Directory.Name}' in.");
+
+                   System.IO.Directory.CreateDirectory(physical);
+
+                   return Stat(Directory, physical)!;
+
+               });
+
+        #endregion
+
+        #region DeleteAsync         (Path, Recursive, ...)
+
+        /// <inheritdoc/>
+        public ValueTask DeleteAsync(VirtualPath        Path,
+                                     Boolean            Recursive,
+                                     CancellationToken  CancellationToken = default)
+        {
+
+            var deleted = Run(Path, () => {
+
+                if (Path.IsRoot)
+                    throw Error(VirtualFileSystemError.AccessDenied, "The root of a storage cannot be removed.");
+
+                var physical = Physical(Path);
+
+                if (Directory.Exists(physical))
+                {
+
+                    if (!Recursive && Directory.EnumerateFileSystemEntries(physical).Any())
+                        throw Error(VirtualFileSystemError.NotEmpty, $"'{Path}' is not empty.");
+
+                    // Does not follow links inside it: a link is removed, not
+                    // what it points to.
+                    Directory.Delete(physical, Recursive);
+
+                }
+
+                else if (File.Exists(physical))
+                    File.Delete(physical);
+
+                else
+                    throw NotFound(Path);
+
+                return true;
+
+            });
+
+            return deleted.IsCompletedSuccessfully
+                       ? ValueTask.CompletedTask
+                       : new ValueTask(deleted.AsTask());
+
+        }
+
+        #endregion
+
+        #region MoveAsync           (From, To, Overwrite, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<StorageEntry> MoveAsync(VirtualPath        From,
+                                                 VirtualPath        To,
+                                                 Boolean            Overwrite,
+                                                 CancellationToken  CancellationToken = default)
+
+            => Run(From, () => {
+
+                   if (From.IsRoot || To.IsRoot)
+                       throw Error(VirtualFileSystemError.AccessDenied, "The root of a storage cannot be moved, nor replaced.");
+
+                   if (To.StartsWith(From) && To != From)
+                       throw Error(VirtualFileSystemError.InvalidPath, $"'{From}' cannot move into itself.");
+
+                   var source  = Physical(From);
+                   var target  = Physical(To);
+                   var parent  = Path.GetDirectoryName(target)!;
+
+                   var isDirectory = Directory.Exists(source);
+
+                   if (!isDirectory && !File.Exists(source))
+                       throw NotFound(From);
+
+                   if (!Directory.Exists(parent))
+                       throw File.Exists(parent)
+                                 ? Error(VirtualFileSystemError.NotADirectory, $"'{To.Parent}' is a file, not a directory.")
+                                 : Error(VirtualFileSystemError.ParentMissing, $"There is no directory '{To.Parent}' to move '{From.Name}' into.");
+
+                   if (From == To)
+                       return Stat(To, target)!;
+
+                   var targetIsDirectory  = Directory.Exists(target);
+                   var targetIsFile       = File.Exists(target);
+
+                   if (targetIsDirectory || (targetIsFile && (isDirectory || !Overwrite)))
+                       throw AlreadyExists(To);
+
+                   if (isDirectory)
+                       Directory.Move(source, target);
+
+                   else
+                       File.Move(source, target, Overwrite);
+
+                   return Stat(To, target)!;
+
+               });
+
+        #endregion
+
+
+        #region (private) Physical(Path)
+
+        /// <summary>
+        /// Where on the disk the path is - after making sure that nothing on
+        /// the way there below the root is a link.
+        /// </summary>
+        private String Physical(VirtualPath Path)
+        {
+
+            if (!Directory.Exists(RootDirectory))
+            {
+
+                if (!CreateRoot)
+                    throw Error(VirtualFileSystemError.Unavailable, $"The directory '{RootDirectory}' is not there - a disk not mounted?");
+
+                Directory.CreateDirectory(RootDirectory);
+
+            }
+
+            var current = RootDirectory;
+
+            foreach (var segment in Path.Segments)
+            {
+
+                current = System.IO.Path.Join(current, segment);
+
+                FileAttributes attributes;
+
+                try
+                {
+                    // Of the link itself, not of what it points to.
+                    attributes = File.GetAttributes(current);
+                }
+                catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    // Nothing here, and so nothing further down either.
+                    continue;
+                }
+
+                if (attributes.HasFlag(FileAttributes.ReparsePoint))
+                    throw NotFound(Path);
+
+            }
+
+            return current;
+
+        }
+
+        #endregion
+
+        #region (private static) Stat(Path, Physical) / Entry(Name, Info)
+
+        private static StorageEntry? Stat(VirtualPath  Path,
+                                          String       Physical)
+        {
+
+            var directory = new DirectoryInfo(Physical);
+
+            if (directory.Exists)
+                return Entry(Path.Name, directory);
+
+            var file = new FileInfo(Physical);
+
+            return file.Exists
+                       ? Entry(Path.Name, file)
+                       : null;
+
+        }
+
+        private static StorageEntry Entry(String          Name,
+                                          FileSystemInfo  Info)
+
+            => new (Name,
+                    Info is DirectoryInfo,
+                    Info is FileInfo file ? file.Length : 0,
+                    new DateTimeOffset(Info.LastWriteTimeUtc, TimeSpan.Zero));
+
+        #endregion
+
+        #region (private static) Run(Path, Action)
+
+        /// <summary>
+        /// What the action returns, with what the disk threw said as what it
+        /// means for the path.
+        /// </summary>
+        private static ValueTask<T> Run<T>(VirtualPath  Path,
+                                           Func<T>      Action)
+        {
+
+            try
+            {
+                return ValueTask.FromResult(Action());
+            }
+            catch (Exception e) when (Translate(Path, e) is VirtualFileSystemException translated)
+            {
+                return ValueTask.FromException<T>(translated);
+            }
+
+        }
+
+        private static VirtualFileSystemException? Translate(VirtualPath  Path,
+                                                             Exception    Exception)
+
+            => Exception switch {
+                   VirtualFileSystemException translated                    => translated,
+                   FileNotFoundException or DirectoryNotFoundException      => NotFound(Path),
+                   UnauthorizedAccessException                              => Error(VirtualFileSystemError.AccessDenied, $"The server may not do that with '{Path}': {Exception.Message}"),
+                   _                                                        => null
+               };
+
+        #endregion
+
+        #region (private static) Error(...) / NotFound(...) / AlreadyExists(...)
+
+        private static VirtualFileSystemException Error(VirtualFileSystemError  Error,
+                                                        String                  Message)
+
+            => new (Error, Message);
+
+        private static VirtualFileSystemException NotFound(VirtualPath Path)
+
+            => new (VirtualFileSystemError.NotFound, $"There is nothing at '{Path}'.");
+
+        private static VirtualFileSystemException AlreadyExists(VirtualPath Path)
+
+            => new (VirtualFileSystemError.AlreadyExists, $"There is something at '{Path}' already.");
+
+        #endregion
+
+    }
+
+}

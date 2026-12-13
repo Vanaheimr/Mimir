@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="12" fill="#2f6fed"/>
+  <!-- A well, seen from the side: Mimir's, where knowledge is kept. -->
+  <path d="M14 26h36v4H14z" fill="#ffffff"/>
+  <path d="M18 30h28v20a4 4 0 0 1-4 4H22a4 4 0 0 1-4-4z" fill="#ffffff" fill-opacity=".9"/>
+  <path d="M22 38h20M22 44h20" stroke="#2f6fed" stroke-width="3" stroke-linecap="round"/>
+  <path d="M20 26V16h24v10" fill="none" stroke="#ffffff" stroke-width="3"/>
+</svg>

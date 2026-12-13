@@ -1,0 +1,98 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>org.GraphDefined.Vanaheimr.Mimir</RootNamespace>
+    <AssemblyName>org.GraphDefined.Vanaheimr.Mimir</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="org.GraphDefined.Vanaheimr.Mimir.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      Hermod and Styx are this library's siblings: below libs/ of an
+      application repository such as MimirCLI, which pins all three as
+      submodules, the way Hermod reaches for Styx.
+    -->
+    <ProjectReference Include="..\..\Hermod\Hermod\Hermod.csproj" />
+    <ProjectReference Include="..\..\Styx\Styx\Styx.csproj" />
+  </ItemGroup>
+
+  <!--
+    SkipFrontendBuild belongs to this project alone and stops here.
+
+    A test project that sets it as a global property would otherwise hand it
+    on to Hermod and Styx as well, which then become second project instances
+    with the same output path as the first - two builds writing the same DLL
+    at the same time. XMPPWebApp learned that the hard way.
+  -->
+  <ItemDefinitionGroup>
+    <ProjectReference>
+      <GlobalPropertiesToRemove>SkipFrontendBuild</GlobalPropertiesToRemove>
+    </ProjectReference>
+  </ItemDefinitionGroup>
+
+
+  <!--
+    Frontend integration
+    ====================
+
+    The web frontend lives in ../Frontend (npm + TypeScript + SCSS + webpack)
+    and is built into ../Frontend/dist. This project runs that build and embeds
+    dist/ as manifest resources named "<RootNamespace>.HTTPRoot.<dir>.<file>",
+    e.g. "org.GraphDefined.Vanaheimr.Mimir.HTTPRoot.assets.app.3f9c1a.js",
+    which MimirServer serves through Hermod's MapSinglePageApplication.
+
+      dotnet build                            builds the frontend when its inputs changed
+      dotnet build -p:SkipFrontendBuild=true  backend only, reuses the existing dist/
+
+    Three targets on purpose:
+      - NpmInstall     runs "npm ci" only when node_modules is missing
+      - BuildFrontend  runs "npm run build" incrementally (Inputs/Outputs)
+      - EmbedFrontend  adds the EmbeddedResource items; it must NOT carry
+                       Inputs/Outputs, because a target skipped as up to date
+                       does not evaluate its item groups.
+    Static globs in the project body would not do: they are evaluated before
+    any target runs, i.e. before dist/ exists on a clean build.
+  -->
+
+  <PropertyGroup Label="Frontend">
+    <FrontendDir>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', 'Frontend'))</FrontendDir>
+    <FrontendDist>$([MSBuild]::NormalizeDirectory('$(FrontendDir)', 'dist'))</FrontendDist>
+    <FrontendResourcePrefix>$(RootNamespace).HTTPRoot.</FrontendResourcePrefix>
+    <FrontendBuildEnabled Condition="'$(SkipFrontendBuild)' != 'true' And '$(DesignTimeBuild)' != 'true'">true</FrontendBuildEnabled>
+  </PropertyGroup>
+
+  <ItemGroup Label="Frontend">
+    <FrontendInput Include="$(FrontendDir)src\**\*" />
+    <FrontendInput Include="$(FrontendDir)package.json;$(FrontendDir)package-lock.json;$(FrontendDir)tsconfig.json;$(FrontendDir)webpack.config.js" />
+  </ItemGroup>
+
+  <Target Name="NpmInstall" Condition="'$(FrontendBuildEnabled)' == 'true' And !Exists('$(FrontendDir)node_modules')">
+    <Message Importance="high" Text="Frontend: installing npm dependencies in '$(FrontendDir)' ..." />
+    <Exec Command="npm ci" WorkingDirectory="$(FrontendDir)" />
+  </Target>
+
+  <Target Name="BuildFrontend" DependsOnTargets="NpmInstall" Inputs="@(FrontendInput)" Outputs="$(FrontendDist)index.html" Condition="'$(FrontendBuildEnabled)' == 'true'">
+    <Message Importance="high" Text="Frontend: running 'npm run build' in '$(FrontendDir)' ..." />
+    <Exec Command="npm run build" WorkingDirectory="$(FrontendDir)" />
+  </Target>
+
+  <Target Name="EmbedFrontend" DependsOnTargets="BuildFrontend" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+
+    <Error Condition="!Exists('$(FrontendDist)index.html')" Text="Frontend build output '$(FrontendDist)' is missing. Run 'npm run build' in '$(FrontendDir)' or drop -p:SkipFrontendBuild=true." />
+
+    <ItemGroup>
+      <_FrontendFile Include="$(FrontendDist)**\*" />
+      <EmbeddedResource Include="@(_FrontendFile)" LogicalName="$(FrontendResourcePrefix)$([System.String]::Copy('%(_FrontendFile.RecursiveDir)').Replace('\', '.').Replace('/', '.'))%(_FrontendFile.Filename)%(_FrontendFile.Extension)" WithCulture="false" />
+    </ItemGroup>
+
+    <Message Importance="high" Text="Frontend: embedding @(_FrontendFile-&gt;Count()) files from '$(FrontendDist)' as '$(FrontendResourcePrefix)*'." />
+
+  </Target>
+
+</Project>

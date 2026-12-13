@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/Dependencies/">
+    <Project Path="../Hermod/Hermod/Hermod.csproj" />
+    <Project Path="../Styx/Styx/Styx.csproj" />
+  </Folder>
+  <Folder Name="/Frontend/">
+    <File Path="Frontend/package.json" />
+    <File Path="Frontend/tsconfig.json" />
+    <File Path="Frontend/webpack.config.js" />
+  </Folder>
+  <Project Path="Mimir/Mimir.csproj" />
+  <Project Path="MimirTests/MimirTests.csproj" />
+</Solution>

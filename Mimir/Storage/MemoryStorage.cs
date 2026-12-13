@@ -1,0 +1,352 @@
+/*
+ * Copyright (c) 2010-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of Vanaheimr Mimir <https://www.github.com/Vanaheimr/Mimir>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+namespace org.GraphDefined.Vanaheimr.Mimir
+{
+
+    /// <summary>
+    /// A storage in memory, gone with the process: for the tests, and for
+    /// trying something out without touching a disk.
+    /// </summary>
+    /// <remarks>
+    /// It answers as <see cref="LocalStorage"/> does - the same errors for the
+    /// same mistakes - so that what is tested against it holds for the disk.
+    /// </remarks>
+    public sealed class MemoryStorage : IStorage
+    {
+
+        #region (private class) Node
+
+        private sealed class Node(String Name, Boolean IsDirectory)
+        {
+
+            public String                    Name          { get; set; } = Name;
+            public Boolean                   IsDirectory   { get; }      = IsDirectory;
+            public Byte[]                    Content       { get; set; } = [];
+            public DateTimeOffset            LastModified  { get; set; } = DateTimeOffset.UtcNow;
+            public Dictionary<String, Node>  Children      { get; }      = new (StringComparer.Ordinal);
+
+            public StorageEntry Entry()
+
+                => new (Name, IsDirectory, IsDirectory ? 0 : Content.LongLength, LastModified);
+
+        }
+
+        #endregion
+
+        #region Data
+
+        private readonly Lock  padlock  = new();
+        private readonly Node  root     = new ("", true);
+
+        #endregion
+
+        #region Properties
+
+        /// <inheritdoc/>
+        public String   Description
+            => "memory";
+
+        /// <summary>
+        /// Whether the storage can be reached; settable, to try out what a disk
+        /// that went away does to the rest.
+        /// </summary>
+        public Boolean  IsAvailable    { get; set; } = true;
+
+        #endregion
+
+
+        #region StatAsync           (Path, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<StorageEntry?> StatAsync(VirtualPath        Path,
+                                                  CancellationToken  CancellationToken = default)
+
+            => Locked(() => Find(Path)?.Entry());
+
+        #endregion
+
+        #region ListAsync           (Directory, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<IReadOnlyList<StorageEntry>> ListAsync(VirtualPath        Directory,
+                                                                CancellationToken  CancellationToken = default)
+
+            => Locked<IReadOnlyList<StorageEntry>>(() => {
+
+                   var node = Find(Directory) ?? throw NotFound(Directory);
+
+                   if (!node.IsDirectory)
+                       throw Error(VirtualFileSystemError.NotADirectory, $"'{Directory}' is a file, not a directory.");
+
+                   return [.. node.Children.Values.Select(child => child.Entry())];
+
+               });
+
+        #endregion
+
+        #region OpenReadAsync       (File, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<Stream> OpenReadAsync(VirtualPath        File,
+                                               CancellationToken  CancellationToken = default)
+
+            => Locked<Stream>(() => {
+
+                   var node = Find(File) ?? throw NotFound(File);
+
+                   if (node.IsDirectory)
+                       throw Error(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+
+                   // The array is replaced, never changed, by a write: the
+                   // stream goes on reading what it was opened on.
+                   return new MemoryStream(node.Content, writable: false);
+
+               });
+
+        #endregion
+
+        #region WriteAsync          (File, Content, Overwrite, ...)
+
+        /// <inheritdoc/>
+        public async ValueTask<StorageEntry> WriteAsync(VirtualPath        File,
+                                                        Stream             Content,
+                                                        Boolean            Overwrite,
+                                                        CancellationToken  CancellationToken = default)
+        {
+
+            // Checked before and after reading the content: before, so that a
+            // mistake does not cost the upload; after, because that is when it
+            // counts.
+            await Locked(() => WritableTarget(File, Overwrite)).ConfigureAwait(false);
+
+            using var buffer = new MemoryStream();
+            await Content.CopyToAsync(buffer, CancellationToken).ConfigureAwait(false);
+
+            return await Locked(() => {
+
+                       var (parent, existing) = WritableTarget(File, Overwrite);
+
+                       var node = existing ?? new Node(File.Name, false);
+                       node.Content       = buffer.ToArray();
+                       node.LastModified  = DateTimeOffset.UtcNow;
+
+                       parent.Children[File.Name] = node;
+
+                       return node.Entry();
+
+                   }).ConfigureAwait(false);
+
+        }
+
+        #endregion
+
+        #region CreateDirectoryAsync(Directory, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<StorageEntry> CreateDirectoryAsync(VirtualPath        Directory,
+                                                            CancellationToken  CancellationToken = default)
+
+            => Locked(() => {
+
+                   if (Directory.IsRoot || Find(Directory) is not null)
+                       throw AlreadyExists(Directory);
+
+                   var parent = ParentOf(Directory, "make");
+                   var node   = new Node(Directory.Name, true);
+
+                   parent.Children[Directory.Name] = node;
+                   parent.LastModified = DateTimeOffset.UtcNow;
+
+                   return node.Entry();
+
+               });
+
+        #endregion
+
+        #region DeleteAsync         (Path, Recursive, ...)
+
+        /// <inheritdoc/>
+        public async ValueTask DeleteAsync(VirtualPath        Path,
+                                           Boolean            Recursive,
+                                           CancellationToken  CancellationToken = default)
+
+            => await Locked(() => {
+
+                   if (Path.IsRoot)
+                       throw Error(VirtualFileSystemError.AccessDenied, "The root of a storage cannot be removed.");
+
+                   var node = Find(Path) ?? throw NotFound(Path);
+
+                   if (node.IsDirectory && !Recursive && node.Children.Count > 0)
+                       throw Error(VirtualFileSystemError.NotEmpty, $"'{Path}' is not empty.");
+
+                   var parent = Find(Path.Parent)!;
+
+                   parent.Children.Remove(Path.Name);
+                   parent.LastModified = DateTimeOffset.UtcNow;
+
+                   return true;
+
+               }).ConfigureAwait(false);
+
+        #endregion
+
+        #region MoveAsync           (From, To, Overwrite, ...)
+
+        /// <inheritdoc/>
+        public ValueTask<StorageEntry> MoveAsync(VirtualPath        From,
+                                                 VirtualPath        To,
+                                                 Boolean            Overwrite,
+                                                 CancellationToken  CancellationToken = default)
+
+            => Locked(() => {
+
+                   if (From.IsRoot || To.IsRoot)
+                       throw Error(VirtualFileSystemError.AccessDenied, "The root of a storage cannot be moved, nor replaced.");
+
+                   if (To.StartsWith(From) && To != From)
+                       throw Error(VirtualFileSystemError.InvalidPath, $"'{From}' cannot move into itself.");
+
+                   var node    = Find(From) ?? throw NotFound(From);
+                   var parent  = ParentOf(To, "move into");
+
+                   if (From == To)
+                       return node.Entry();
+
+                   if (parent.Children.TryGetValue(To.Name, out var existing) &&
+                       (existing.IsDirectory || node.IsDirectory || !Overwrite))
+                       throw AlreadyExists(To);
+
+                   var oldParent = Find(From.Parent)!;
+
+                   oldParent.Children.Remove(From.Name);
+                   oldParent.LastModified = DateTimeOffset.UtcNow;
+
+                   node.Name = To.Name;
+                   parent.Children[To.Name] = node;
+                   parent.LastModified = DateTimeOffset.UtcNow;
+
+                   return node.Entry();
+
+               });
+
+        #endregion
+
+
+        #region (private) Find(Path) / ParentOf(Path, Doing) / WritableTarget(File, Overwrite)
+
+        private Node? Find(VirtualPath Path)
+        {
+
+            var node = root;
+
+            foreach (var segment in Path.Segments)
+            {
+                if (!node.IsDirectory || !node.Children.TryGetValue(segment, out var child))
+                    return null;
+
+                node = child;
+            }
+
+            return node;
+
+        }
+
+        private Node ParentOf(VirtualPath  Path,
+                              String       Doing)
+        {
+
+            var parent = Find(Path.Parent);
+
+            if (parent is null)
+                throw Error(VirtualFileSystemError.ParentMissing, $"There is no directory '{Path.Parent}' to {Doing} '{Path.Name}'.");
+
+            if (!parent.IsDirectory)
+                throw Error(VirtualFileSystemError.NotADirectory, $"'{Path.Parent}' is a file, not a directory.");
+
+            return parent;
+
+        }
+
+        private (Node Parent, Node? Existing) WritableTarget(VirtualPath  File,
+                                                             Boolean      Overwrite)
+        {
+
+            if (File.IsRoot)
+                throw Error(VirtualFileSystemError.IsADirectory, "The root is a directory, not a file.");
+
+            var parent = ParentOf(File, "write");
+
+            parent.Children.TryGetValue(File.Name, out var existing);
+
+            if (existing is { IsDirectory: true })
+                throw Error(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+
+            if (existing is not null && !Overwrite)
+                throw AlreadyExists(File);
+
+            return (parent, existing);
+
+        }
+
+        #endregion
+
+        #region (private) Locked(Action)
+
+        private ValueTask<T> Locked<T>(Func<T> Action)
+        {
+
+            if (!IsAvailable)
+                return ValueTask.FromException<T>(Error(VirtualFileSystemError.Unavailable, "The storage is not available."));
+
+            try
+            {
+                lock (padlock)
+                {
+                    return ValueTask.FromResult(Action());
+                }
+            }
+            catch (VirtualFileSystemException e)
+            {
+                return ValueTask.FromException<T>(e);
+            }
+
+        }
+
+        #endregion
+
+        #region (private static) Error(...) / NotFound(...) / AlreadyExists(...)
+
+        private static VirtualFileSystemException Error(VirtualFileSystemError  Error,
+                                                        String                  Message)
+
+            => new (Error, Message);
+
+        private static VirtualFileSystemException NotFound(VirtualPath Path)
+
+            => new (VirtualFileSystemError.NotFound, $"There is nothing at '{Path}'.");
+
+        private static VirtualFileSystemException AlreadyExists(VirtualPath Path)
+
+            => new (VirtualFileSystemError.AlreadyExists, $"There is something at '{Path}' already.");
+
+        #endregion
+
+    }
+
+}

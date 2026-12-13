@@ -1,0 +1,2 @@
+# Shell scripts MUST stay LF, otherwise they fail to run under WSL/bash ("\r: command not found").
+*.sh    text eol=lf

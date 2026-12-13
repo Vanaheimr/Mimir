@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  # Pull requests: one run per branch, newest wins. Pushes: one run per commit,
+  # and nothing cancels anything - a commit with no verdict is a hole nobody
+  # comes back to fill.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+
+  # ---------------------------------------------------------------------------
+  # Windows, where the file names VirtualPath refuses are real problems and a
+  # symbolic link needs a privilege; Debian 13, where the server is deployed.
+  # GitHub has no Debian runner image, so that leg is an Ubuntu runner with a
+  # debian:13 container.
+  #
+  # Mimir is a library within a solution of siblings: Mimir.slnx refers to
+  # ../Hermod and ../Styx, as they sit beside it in MimirCLI/libs. So both are
+  # cloned next to the checkout here - at their newest master, as the library
+  # itself pins nothing; MimirCLI's CI is where pinned versions are tested.
+  # ---------------------------------------------------------------------------
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            leg: windows-latest
+          - os: ubuntu-latest
+            container: debian:13
+            leg: debian-13-container
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+
+      - name: Allow long paths (Windows)
+        if: runner.os == 'Windows'
+        run: git config --system core.longpaths true
+
+      - name: Install prerequisites (Debian container)
+        if: runner.os == 'Linux'
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git libicu76 libssl3t64 libstdc++6 tzdata xz-utils && git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v7
+        with:
+          path: libs/Mimir
+
+      - name: Hermod and Styx beside it
+        shell: bash
+        run: |
+          set -eu
+          for library in Hermod Styx; do
+              git clone --quiet --depth 1 "https://github.com/Vanaheimr/$library.git" "libs/$library"
+              echo "$library: $(git -C libs/$library rev-parse --short=8 HEAD)"
+          done
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: libs/Mimir/Frontend/package-lock.json
+
+      - name: Install the frontend dependencies
+        working-directory: libs/Mimir/Frontend
+        run: npm ci
+
+      - name: Typecheck the frontend
+        working-directory: libs/Mimir/Frontend
+        run: npm run typecheck
+
+      - name: Test the frontend
+        working-directory: libs/Mimir/Frontend
+        run: npm test
+
+      - name: Build the frontend bundle
+        working-directory: libs/Mimir/Frontend
+        run: npm run build
+
+      - name: Build
+        run: dotnet build libs/Mimir/MimirTests/MimirTests.csproj --configuration Release
+
+      - name: Test
+        timeout-minutes: 10
+        run: dotnet test libs/Mimir/MimirTests/MimirTests.csproj --configuration Release --no-build --logger "console;verbosity=normal" --logger "trx;LogFileName=${{ matrix.leg }}.trx" --results-directory artifacts
+
+      - name: Upload test results
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.leg }}
+          path: artifacts/*.trx

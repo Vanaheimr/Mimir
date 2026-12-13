@@ -1,0 +1,405 @@
+/*
+ * Copyright (c) 2010-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of Vanaheimr Mimir <https://www.github.com/Vanaheimr/Mimir>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using System.Diagnostics.CodeAnalysis;
+
+using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+
+#endregion
+
+namespace org.GraphDefined.Vanaheimr.Mimir
+{
+
+    /// <summary>
+    /// One login: its name, its password as a hash, and the groups it is in.
+    /// </summary>
+    /// <param name="Login">Its name - also the name of its private directory.</param>
+    /// <param name="Password">Its password, as PBKDF2 hash; null for a login that cannot sign in with one.</param>
+    /// <param name="Groups">The groups it is in, without the '@'.</param>
+    /// <param name="Created">When it was made.</param>
+    public sealed record Account(String                 Login,
+                                 SecurePassword?        Password,
+                                 IReadOnlyList<String>  Groups,
+                                 DateTimeOffset         Created)
+    {
+
+        /// <summary>
+        /// Whether the login is in the given group.
+        /// </summary>
+        public Boolean IsIn(String Group)
+
+            => Groups.Contains(Group, StringComparer.Ordinal);
+
+    }
+
+
+    /// <summary>
+    /// The logins of a Mimir server, kept in a JSON file - users.json - that is
+    /// written anew after every change.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The file is read once, when this is made; what is in memory is what
+    /// counts from then on, and every change goes through here. A file edited
+    /// by hand while the server runs is overwritten at the next change.
+    /// </para>
+    /// <para>
+    /// Passwords are stored as Hermod's <see cref="SecurePassword"/> - PBKDF2
+    /// with HMAC-SHA256 and 600,000 iterations, in PHC notation - and never
+    /// anywhere as they were typed.
+    /// </para>
+    /// </remarks>
+    public sealed class Accounts
+    {
+
+        #region (private records) The file
+
+        private sealed record AccountsFile(List<AccountRecord> Accounts);
+
+        private sealed record AccountRecord(String         Login,
+                                            String?        Password,
+                                            List<String>?  Groups,
+                                            DateTimeOffset Created);
+
+        #endregion
+
+        #region Data
+
+        /// <summary>
+        /// The longest login and group name.
+        /// </summary>
+        public const Int32 MaxNameLength = 32;
+
+        /// <summary>
+        /// A hash to verify against when there is no login of the given name,
+        /// so that an unknown name takes as long to refuse as a wrong password.
+        /// </summary>
+        private static readonly Lazy<SecurePassword> nobody = new (() => SecurePassword.Create(Guid.NewGuid().ToString()));
+
+        private readonly Lock                        padlock   = new();
+        private          IReadOnlyList<Account>      accounts;
+
+        #endregion
+
+        #region Properties
+
+        /// <summary>
+        /// The file the logins are kept in; null for logins only in memory.
+        /// </summary>
+        public String?                 FilePath    { get; }
+
+        /// <summary>
+        /// Every login, sorted by name.
+        /// </summary>
+        public IReadOnlyList<Account>  All
+            => accounts;
+
+        /// <summary>
+        /// The number of logins.
+        /// </summary>
+        public Int32                   Count
+            => accounts.Count;
+
+        #endregion
+
+        #region Constructor(s)
+
+        /// <summary>
+        /// The logins in the given file - none, where there is no file yet.
+        /// </summary>
+        /// <param name="FilePath">The file; null to keep the logins in memory only.</param>
+        public Accounts(String? FilePath)
+        {
+
+            this.FilePath = FilePath is not null
+                                ? Path.GetFullPath(FilePath)
+                                : null;
+
+            var file = this.FilePath is not null
+                           ? JsonFile.Read<AccountsFile>(this.FilePath)
+                           : null;
+
+            accounts = Sorted((file?.Accounts ?? []).Select(record => {
+
+                           if (!IsName(record.Login, out var problem))
+                               throw new InvalidDataException($"'{FilePath}': {problem}");
+
+                           SecurePassword? password = record.Password is not null
+                                                          ? SecurePassword.TryParse(record.Password)
+                                                                ?? throw new InvalidDataException($"'{FilePath}': the password of '{record.Login}' is no PHC hash.")
+                                                          : null;
+
+                           return new Account(record.Login, password, record.Groups ?? [], record.Created);
+
+                       }));
+
+        }
+
+        #endregion
+
+
+        #region (static) IsName(Name, out Problem)
+
+        /// <summary>
+        /// Whether a login or a group may have the given name: 1 to 32 of the
+        /// lower-case letters a to z, the digits, '.', '-' and '_', beginning
+        /// with a letter or a digit.
+        /// </summary>
+        /// <remarks>
+        /// Narrow on purpose: a login is the name of a directory on the server's
+        /// disk, a part of URLs and of SFTP user names, and appears in logs, and
+        /// in all of those a name that needs no quoting is one less thing to get
+        /// wrong.
+        /// </remarks>
+        public static Boolean IsName(String?                           Name,
+                                     [NotNullWhen(false)] out String?  Problem)
+        {
+
+            Problem = Name switch {
+
+                null or ""
+                    => "A name cannot be empty.",
+
+                { Length: > MaxNameLength }
+                    => $"'{Name}' is longer than {MaxNameLength} characters.",
+
+                _ when !Char.IsAsciiLetterLower(Name[0]) && !Char.IsAsciiDigit(Name[0])
+                    => $"'{Name}' has to begin with a lower-case letter or a digit.",
+
+                _ when Name.Any(c => !Char.IsAsciiLetterLower(c) && !Char.IsAsciiDigit(c) && c is not '.' and not '-' and not '_')
+                    => $"'{Name}' may only have lower-case letters a-z, digits, '.', '-' and '_' in it.",
+
+                _   => null
+
+            };
+
+            return Problem is null;
+
+        }
+
+        #endregion
+
+
+        #region Find(Login)
+
+        /// <summary>
+        /// The login of the given name, or null.
+        /// </summary>
+        public Account? Find(String Login)
+
+            => accounts.FirstOrDefault(account => account.Login == Login);
+
+        #endregion
+
+        #region Authenticate(Login, Password)
+
+        /// <summary>
+        /// The login, where the password is its password; null otherwise -
+        /// after as long as it takes to check a password either way.
+        /// </summary>
+        public Account? Authenticate(String  Login,
+                                     String  Password)
+        {
+
+            var account = Find(Login);
+
+            if (account?.Password is not SecurePassword password || Password.Length == 0)
+            {
+                nobody.Value.Verify(Password.Length > 0 ? Password : "-");
+                return null;
+            }
+
+            return password.Verify(Password)
+                       ? account
+                       : null;
+
+        }
+
+        #endregion
+
+        #region Add(Login, Password, Groups)
+
+        /// <summary>
+        /// A new login.
+        /// </summary>
+        /// <param name="Login">Its name.</param>
+        /// <param name="Password">Its password; null for one that cannot sign in with a password.</param>
+        /// <param name="Groups">The groups it is in.</param>
+        public Account Add(String                Login,
+                           String?               Password,
+                           IEnumerable<String>?  Groups = null)
+        {
+
+            if (!IsName(Login, out var problem))
+                throw new ArgumentException(problem, nameof(Login));
+
+            var groups = CheckedGroups(Groups);
+
+            lock (padlock)
+            {
+
+                if (Find(Login) is not null)
+                    throw new ArgumentException($"There is a login '{Login}' already.", nameof(Login));
+
+                var account = new Account(Login,
+                                          Password is not null ? SecurePassword.Create(Password) : (SecurePassword?) null,
+                                          groups,
+                                          DateTimeOffset.UtcNow);
+
+                Replace([ .. accounts, account ]);
+
+                return account;
+
+            }
+
+        }
+
+        #endregion
+
+        #region SetPassword(Login, Password)
+
+        /// <summary>
+        /// A new password for the login; null for none.
+        /// </summary>
+        public Account SetPassword(String   Login,
+                                   String?  Password)
+
+            => Change(Login, account => account with {
+                                            Password = Password is not null ? SecurePassword.Create(Password) : (SecurePassword?) null
+                                        });
+
+        #endregion
+
+        #region SetGroups(Login, Groups)
+
+        /// <summary>
+        /// The groups the login is in, from now on.
+        /// </summary>
+        public Account SetGroups(String               Login,
+                                 IEnumerable<String>  Groups)
+        {
+
+            var groups = CheckedGroups(Groups);
+
+            return Change(Login, account => account with { Groups = groups });
+
+        }
+
+        #endregion
+
+        #region Remove(Login)
+
+        /// <summary>
+        /// The login gone; whether there was one. Its private directory stays
+        /// on the disk.
+        /// </summary>
+        public Boolean Remove(String Login)
+        {
+
+            lock (padlock)
+            {
+
+                if (Find(Login) is null)
+                    return false;
+
+                Replace([ .. accounts.Where(account => account.Login != Login) ]);
+
+                return true;
+
+            }
+
+        }
+
+        #endregion
+
+
+        #region (private) Change(Login, Changed)
+
+        private Account Change(String                 Login,
+                               Func<Account, Account> Changed)
+        {
+
+            lock (padlock)
+            {
+
+                var account = Find(Login) ?? throw new ArgumentException($"There is no login '{Login}'.", nameof(Login));
+                var changed = Changed(account);
+
+                Replace([ .. accounts.Where(other => other.Login != Login), changed ]);
+
+                return changed;
+
+            }
+
+        }
+
+        #endregion
+
+        #region (private) Replace(Accounts)
+
+        /// <summary>
+        /// The file first, then memory: a change that cannot be saved is not made.
+        /// </summary>
+        private void Replace(IEnumerable<Account> Accounts)
+        {
+
+            var sorted = Sorted(Accounts);
+
+            if (FilePath is not null)
+                JsonFile.Write(FilePath,
+                               new AccountsFile([ .. sorted.Select(account => new AccountRecord(account.Login,
+                                                                                               account.Password?.ToString(),
+                                                                                               [ .. account.Groups ],
+                                                                                               account.Created)) ]));
+
+            accounts = sorted;
+
+        }
+
+        #endregion
+
+        #region (private static) Sorted(Accounts) / CheckedGroups(Groups)
+
+        private static IReadOnlyList<Account> Sorted(IEnumerable<Account> Accounts)
+
+            => [ .. Accounts.OrderBy(account => account.Login, StringComparer.Ordinal) ];
+
+        private static IReadOnlyList<String> CheckedGroups(IEnumerable<String>? Groups)
+        {
+
+            var groups = (Groups ?? []).Select(group => group.TrimStart('@')).
+                                        Distinct(StringComparer.Ordinal).
+                                        Order(StringComparer.Ordinal).
+                                        ToArray();
+
+            foreach (var group in groups)
+            {
+                if (!IsName(group, out var problem))
+                    throw new ArgumentException(problem, nameof(Groups));
+            }
+
+            return groups;
+
+        }
+
+        #endregion
+
+    }
+
+}

@@ -1,0 +1,237 @@
+/*
+ * Copyright (c) 2010-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of Vanaheimr Mimir <https://www.github.com/Vanaheimr/Mimir>
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using System.Collections.Concurrent;
+
+#endregion
+
+namespace org.GraphDefined.Vanaheimr.Mimir
+{
+
+    /// <summary>
+    /// A file or directory as a login sees it in the virtual file system.
+    /// </summary>
+    /// <param name="Path">Where it is, in the login's view.</param>
+    /// <param name="IsDirectory">Whether it is a directory.</param>
+    /// <param name="Length">Its length in bytes; 0 for a directory.</param>
+    /// <param name="LastModified">When its content last changed.</param>
+    /// <param name="CanWrite">Whether the login may change the file, or put something into the directory.</param>
+    /// <param name="CanRemove">Whether the login may rename, move or remove it - never a mount point, "/home" or a directory of Mimir's own.</param>
+    /// <param name="Kind">What it is to the virtual file system.</param>
+    public sealed record FileEntry(VirtualPath     Path,
+                                   Boolean         IsDirectory,
+                                   Int64           Length,
+                                   DateTimeOffset  LastModified,
+                                   Boolean         CanWrite,
+                                   Boolean         CanRemove,
+                                   FileEntryKind   Kind)
+    {
+
+        /// <summary>
+        /// Its name; empty for the root.
+        /// </summary>
+        public String   Name
+            => Path.Name;
+
+        /// <summary>
+        /// A strong validator for the content of a file - which changes whenever
+        /// its length or its time of change do - and null for a directory.
+        /// </summary>
+        public String?  ETag
+            => IsDirectory
+                   ? null
+                   : $"\"{LastModified.UtcTicks:x}-{Length:x}\"";
+
+    }
+
+
+    /// <summary>
+    /// What a file or directory is to the virtual file system.
+    /// </summary>
+    public enum FileEntryKind
+    {
+
+        /// <summary>A file.</summary>
+        File,
+
+        /// <summary>A directory inside the private directory of a login or inside a mount.</summary>
+        Directory,
+
+        /// <summary>The private directory of the login, "/home".</summary>
+        Home,
+
+        /// <summary>The directory a mount is shown at.</summary>
+        Mount,
+
+        /// <summary>A directory Mimir makes up to hold mounts: the root, or "/teams" above "/teams/a".</summary>
+        Virtual
+
+    }
+
+
+    /// <summary>
+    /// The virtual file system of a Mimir server: the private directories of
+    /// the logins below the data directory, and the mounts - and from them,
+    /// for each login, the view of it that login has.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Every login sees the same shape: its private directory at "/home", and
+    /// every mount it may read at the mount's path. A mount it may not read is
+    /// not there for it at all. Directories that only hold mounts - the root,
+    /// "/teams" above "/teams/a" - are Mimir's own: they can be listed, and
+    /// nothing can be put into them, renamed or removed.
+    /// </para>
+    /// <para>
+    /// Nobody has rights beyond what the mounts grant: an administrator who
+    /// is to see every private directory is given a mount of the directory
+    /// they are in - <see cref="HomesDirectory"/> - like anybody else.
+    /// </para>
+    /// </remarks>
+    public sealed class VirtualFileSystem
+    {
+
+        #region Data
+
+        /// <summary>
+        /// The name every login's private directory is shown under, in the root.
+        /// </summary>
+        public const String HomeName = "home";
+
+        private readonly ConcurrentDictionary<String, IStorage> storages = new (StringComparer.Ordinal);
+
+        private readonly Func<String, IStorage>  homeStorage;
+        private readonly Func<Mount,  IStorage>  mountStorage;
+
+        #endregion
+
+        #region Properties
+
+        /// <summary>
+        /// Where the private directories and relative mounts are; null for a
+        /// file system that keeps all of it in memory.
+        /// </summary>
+        public String?     DataDirectory     { get; }
+
+        /// <summary>
+        /// Where the private directories are: one per login, named as it.
+        /// </summary>
+        public String?     HomesDirectory
+            => DataDirectory is not null
+                   ? Path.Combine(DataDirectory, "homes")
+                   : null;
+
+        /// <summary>
+        /// The logins.
+        /// </summary>
+        public Accounts    Accounts          { get; }
+
+        /// <summary>
+        /// The mounts.
+        /// </summary>
+        public MountTable  Mounts            { get; }
+
+        #endregion
+
+        #region Constructor(s)
+
+        /// <summary>
+        /// The virtual file system of the given logins and mounts, on the disk.
+        /// </summary>
+        /// <param name="DataDirectory">Where the private directories are, and what relative mount directories are relative to.</param>
+        /// <param name="Accounts">The logins.</param>
+        /// <param name="Mounts">The mounts.</param>
+        public VirtualFileSystem(String      DataDirectory,
+                                 Accounts    Accounts,
+                                 MountTable  Mounts)
+        {
+
+            this.DataDirectory  = Path.GetFullPath(DataDirectory);
+            this.Accounts       = Accounts;
+            this.Mounts         = Mounts;
+
+            homeStorage         = login => new LocalStorage(Path.Combine(HomesDirectory!, login), CreateRoot: true);
+            mountStorage        = mount => new LocalStorage(ResolveDirectory(mount.Directory));
+
+        }
+
+        /// <summary>
+        /// A virtual file system whose storages are made by the given functions -
+        /// <see cref="MemoryStorage"/>s in the tests.
+        /// </summary>
+        /// <param name="Accounts">The logins.</param>
+        /// <param name="Mounts">The mounts.</param>
+        /// <param name="HomeStorage">The private directory of a login, by its name.</param>
+        /// <param name="MountStorage">The storage of a mount.</param>
+        public VirtualFileSystem(Accounts                Accounts,
+                                 MountTable              Mounts,
+                                 Func<String, IStorage>  HomeStorage,
+                                 Func<Mount,  IStorage>  MountStorage)
+        {
+
+            this.Accounts       = Accounts;
+            this.Mounts         = Mounts;
+            this.homeStorage    = HomeStorage;
+            this.mountStorage   = MountStorage;
+
+        }
+
+        #endregion
+
+
+        #region For(Account)
+
+        /// <summary>
+        /// The virtual file system as the given login sees it.
+        /// </summary>
+        public FileSystemView For(Account Account)
+
+            => new (this, Account);
+
+        #endregion
+
+        #region ResolveDirectory(Directory)
+
+        /// <summary>
+        /// A mount's directory as a full path: relative ones below the data directory.
+        /// </summary>
+        public String ResolveDirectory(String Directory)
+
+            => DataDirectory is not null
+                   ? Path.GetFullPath(Directory, DataDirectory)
+                   : Directory;
+
+        #endregion
+
+
+        #region (internal) HomeOf(Login) / StorageOf(Mount)
+
+        internal IStorage HomeOf(String Login)
+
+            => storages.GetOrAdd($"home:{Login}", _ => homeStorage(Login));
+
+        internal IStorage StorageOf(Mount Mount)
+
+            => storages.GetOrAdd($"mount:{Mount.Path}:{Mount.Directory}", _ => mountStorage(Mount));
+
+        #endregion
+
+    }
+
+}
