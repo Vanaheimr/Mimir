@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Frontend of the Vanaheimr Mimir file server: what is on the server, in the browser - HTML, SCSS and TypeScript bundled by webpack, served by the Hermod HTTP/1.1 server.",
   "private": true,
-  "license": "Apache-2.0",
+  "license": "AGPL-3.0-only",
   "engines": {
     "node": ">=22"
   },

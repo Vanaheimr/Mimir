@@ -61,4 +61,4 @@ be on the PATH. `-p:SkipFrontendBuild=true` skips both and embeds whatever
 
 ## License
 
-Apache License 2.0 — see [LICENSE](LICENSE).
+GNU Affero General Public License v3.0 — see [LICENSE](LICENSE).
