@@ -46,7 +46,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// mounts of the operating systems - send their login with every request,
     /// as HTTP Basic. Only they are challenged for it: a browser that receives
     /// a Basic challenge asks with a dialog of its own, and then sends what was
-    /// typed there to this server from every page that links to it.
+    /// typed there to this server from every page that links to it. A browser
+    /// is challenged for a scheme of Mimir's own, MimirSession, for which no
+    /// browser has a dialog - RFC 9110 wants a challenge in every 401.
     /// </para>
     /// <para>
     /// Against requests a foreign page makes the browser send - a form posted
@@ -133,7 +135,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 throttle.Failed(address);
                 Options.Logger.Log(LogLevel.Warning, $"Sign-in as '{Printable(login)}' from {address} failed: wrong login or password.");
 
-                return Error(Request, HTTPStatusCode.Unauthorized, "Unauthorized", "Wrong login or password.");
+                return Unauthorized(Request, "Wrong login or password.");
 
             }
 
@@ -382,18 +384,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <summary>
         /// 401 - challenging for HTTP Basic only clients that are no browser,
         /// which are told by the Sec-Fetch-Site every current browser sends.
+        /// A browser gets a challenge too, as RFC 9110, Section 15.5.2 wants -
+        /// of the scheme MimirSession, the sign-in of POST session, for which
+        /// it shows no dialog of its own.
         /// </summary>
         private HTTPResponse Unauthorized(HTTPRequest  Request,
                                           String       Message)
+        {
 
-            => Error(Request,
-                     HTTPStatusCode.Unauthorized,
-                     "Unauthorized",
-                     Message,
-                     response => {
-                         if (Request.GetHeaderField("Sec-Fetch-Site") is null)
-                             response.Set("WWW-Authenticate", $"Basic realm=\"{Options.ServerName.Replace("\\", "").Replace("\"", "")}\", charset=\"UTF-8\"");
-                     });
+            var realm = Options.ServerName.Replace("\\", "").Replace("\"", "");
+
+            return Error(Request,
+                         HTTPStatusCode.Unauthorized,
+                         "Unauthorized",
+                         Message,
+                         response => response.Set("WWW-Authenticate",
+                                                  Request.GetHeaderField("Sec-Fetch-Site") is null
+                                                      ? $"Basic realm=\"{realm}\", charset=\"UTF-8\""
+                                                      : $"MimirSession realm=\"{realm}\""));
+
+        }
 
         private static HTTPResponse TooManyAttempts(HTTPRequest  Request,
                                                     TimeSpan     RetryAfter)

@@ -91,7 +91,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    var node = Find(Directory) ?? throw NotFound(Directory);
 
                    if (!node.IsDirectory)
-                       throw Error(VirtualFileSystemError.NotADirectory, $"'{Directory}' is a file, not a directory.");
+                       throw Error(VirtualFileSystemError.NotADirectory, "'{0}' is a file, not a directory.", Directory);
 
                    return [.. node.Children.Values.Select(child => child.Entry())];
 
@@ -110,7 +110,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    var node = Find(File) ?? throw NotFound(File);
 
                    if (node.IsDirectory)
-                       throw Error(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+                       throw Error(VirtualFileSystemError.IsADirectory, "'{0}' is a directory, not a file.", File);
 
                    // The array is replaced, never changed, by a write: the
                    // stream goes on reading what it was opened on.
@@ -166,7 +166,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    if (Directory.IsRoot || Find(Directory) is not null)
                        throw AlreadyExists(Directory);
 
-                   var parent = ParentOf(Directory, "make");
+                   var parent = ParentOf(Directory, $"make '{Directory.Name}' in");
                    var node   = new Node(Directory.Name, true);
 
                    parent.Children[Directory.Name] = node;
@@ -193,7 +193,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    var node = Find(Path) ?? throw NotFound(Path);
 
                    if (node.IsDirectory && !Recursive && node.Children.Count > 0)
-                       throw Error(VirtualFileSystemError.NotEmpty, $"'{Path}' is not empty.");
+                       throw Error(VirtualFileSystemError.NotEmpty, "'{0}' is not empty.", Path);
 
                    var parent = Find(Path.Parent)!;
 
@@ -220,10 +220,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                        throw Error(VirtualFileSystemError.AccessDenied, "The root of a storage cannot be moved, nor replaced.");
 
                    if (To.StartsWith(From) && To != From)
-                       throw Error(VirtualFileSystemError.InvalidPath, $"'{From}' cannot move into itself.");
+                       throw Error(VirtualFileSystemError.InvalidPath, "'{0}' cannot move into itself.", From);
 
                    var node    = Find(From) ?? throw NotFound(From);
-                   var parent  = ParentOf(To, "move into");
+                   var parent  = ParentOf(To, $"move '{From.Name}' into");
 
                    if (From == To)
                        return node.Entry();
@@ -274,10 +274,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var parent = Find(Path.Parent);
 
             if (parent is null)
-                throw Error(VirtualFileSystemError.ParentMissing, $"There is no directory '{Path.Parent}' to {Doing} '{Path.Name}'.");
+                throw VirtualFileSystemException.NoDirectory(Path.Parent, Doing);
 
             if (!parent.IsDirectory)
-                throw Error(VirtualFileSystemError.NotADirectory, $"'{Path.Parent}' is a file, not a directory.");
+                throw Error(VirtualFileSystemError.NotADirectory, "'{0}' is a file, not a directory.", Path.Parent);
 
             return parent;
 
@@ -290,12 +290,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (File.IsRoot)
                 throw Error(VirtualFileSystemError.IsADirectory, "The root is a directory, not a file.");
 
-            var parent = ParentOf(File, "write");
+            var parent = ParentOf(File, $"write '{File.Name}' into");
 
             parent.Children.TryGetValue(File.Name, out var existing);
 
             if (existing is { IsDirectory: true })
-                throw Error(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+                throw Error(VirtualFileSystemError.IsADirectory, "'{0}' is a directory, not a file.", File);
 
             if (existing is not null && !Overwrite)
                 throw AlreadyExists(File);
@@ -333,17 +333,18 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #region (private static) Error(...) / NotFound(...) / AlreadyExists(...)
 
         private static VirtualFileSystemException Error(VirtualFileSystemError  Error,
-                                                        String                  Message)
+                                                        String                  Template,
+                                                        params Object?[]        Arguments)
 
-            => new (Error, Message);
+            => VirtualFileSystemException.About(Error, Template, Arguments);
 
         private static VirtualFileSystemException NotFound(VirtualPath Path)
 
-            => new (VirtualFileSystemError.NotFound, $"There is nothing at '{Path}'.");
+            => Error(VirtualFileSystemError.NotFound, "There is nothing at '{0}'.", Path);
 
         private static VirtualFileSystemException AlreadyExists(VirtualPath Path)
 
-            => new (VirtualFileSystemError.AlreadyExists, $"There is something at '{Path}' already.");
+            => Error(VirtualFileSystemError.AlreadyExists, "There is something at '{0}' already.", Path);
 
         #endregion
 

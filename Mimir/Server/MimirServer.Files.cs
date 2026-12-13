@@ -229,6 +229,22 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var existing   = await TryStat(view, path, Request.CancellationToken).ConfigureAwait(false);
             var overwrite  = true;
 
+            #region Preconditions, in the order of RFC 9110, Section 13.2.2
+
+            if (Request.IfMatch is String ifMatch)
+            {
+                if (existing?.ETag is not String version || !FileHTTP.Matches(ifMatch, version, Weak: false))
+                    return Error(Request, HTTPStatusCode.PreconditionFailed, "PreconditionFailed", $"'{path}' is not the version If-Match names.");
+            }
+
+            // Without a file there is no modification date, and the field is
+            // ignored (Section 13.1.4); so it is for a directory, which a PUT
+            // does not replace anyway.
+            else if (existing is { IsDirectory: false } &&
+                     FileHTTP.ParseDate(Request.IfUnmodifiedSince) is DateTimeOffset unmodifiedSince &&
+                     FileHTTP.Seconds(existing.LastModified) > unmodifiedSince)
+                return Error(Request, HTTPStatusCode.PreconditionFailed, "PreconditionFailed", $"'{path}' changed since {unmodifiedSince:r}.");
+
             if (Request.IfNoneMatch is String ifNoneMatch)
             {
 
@@ -247,9 +263,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             }
 
-            if (Request.IfMatch is String ifMatch &&
-                (existing?.ETag is not String version || !FileHTTP.Matches(ifMatch, version, Weak: false)))
-                return Error(Request, HTTPStatusCode.PreconditionFailed, "PreconditionFailed", $"'{path}' is not the version If-Match names.");
+            #endregion
 
             FileEntry written;
 

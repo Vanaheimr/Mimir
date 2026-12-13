@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+using System.Globalization;
+
 namespace org.GraphDefined.Vanaheimr.Mimir
 {
 
@@ -92,16 +94,109 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// <summary>
     /// Something asked of the virtual file system that could not be done, and why.
     /// </summary>
-    /// <param name="Error">Why, as a protocol can act on it.</param>
-    /// <param name="Message">Why, as a person can read it.</param>
-    public sealed class VirtualFileSystemException(VirtualFileSystemError  Error,
-                                                   String                  Message) : Exception(Message)
+    public sealed class VirtualFileSystemException : Exception
     {
+
+        #region Data
+
+        private readonly String?    template;
+        private readonly Object?[]  arguments;
+
+        #endregion
+
+        #region Properties
 
         /// <summary>
         /// Why, as a protocol can act on it.
         /// </summary>
-        public VirtualFileSystemError  Error    { get; } = Error;
+        public VirtualFileSystemError  Error    { get; }
+
+        #endregion
+
+        #region Constructor(s)
+
+        /// <summary>
+        /// Something that could not be done, and why.
+        /// </summary>
+        /// <param name="Error">Why, as a protocol can act on it.</param>
+        /// <param name="Message">Why, as a person can read it.</param>
+        public VirtualFileSystemException(VirtualFileSystemError  Error,
+                                          String                  Message)
+
+            : base(Message)
+
+        {
+            this.Error      = Error;
+            this.arguments  = [];
+        }
+
+        private VirtualFileSystemException(VirtualFileSystemError  Error,
+                                           String                  Template,
+                                           Object?[]               Arguments)
+
+            : base(String.Format(CultureInfo.InvariantCulture, Template, Arguments))
+
+        {
+            this.Error      = Error;
+            this.template   = Template;
+            this.arguments  = Arguments;
+        }
+
+        #endregion
+
+
+        #region (static) About(Error, Template, params Arguments)
+
+        /// <summary>
+        /// Something that could not be done, with the paths it is about kept
+        /// apart from the words: a storage knows only its own paths - "/notes"
+        /// - and the view of a login puts them where that login sees them -
+        /// "/shared/notes" - with <see cref="Below"/>.
+        /// </summary>
+        /// <param name="Error">Why, as a protocol can act on it.</param>
+        /// <param name="Template">Why, as a person can read it, with {0}, {1}, ... for the arguments.</param>
+        /// <param name="Arguments">The arguments: every <see cref="VirtualPath"/> among them is one Below moves.</param>
+        public static VirtualFileSystemException About(VirtualFileSystemError  Error,
+                                                       String                  Template,
+                                                       params Object?[]        Arguments)
+
+            => new (Error, Template, Arguments);
+
+        #endregion
+
+        #region (static) NoDirectory(Parent, Doing)
+
+        /// <summary>
+        /// ParentMissing: "There is no directory '/notes' to write 'a.txt' into." -
+        /// the same words wherever it is found out.
+        /// </summary>
+        /// <param name="Parent">The directory that is not there.</param>
+        /// <param name="Doing">What was to be done, with the name: "write 'a.txt' into".</param>
+        public static VirtualFileSystemException NoDirectory(VirtualPath  Parent,
+                                                             String       Doing)
+
+            => About(VirtualFileSystemError.ParentMissing, "There is no directory '{0}' to {1}.", Parent, Doing);
+
+        #endregion
+
+        #region Below(ShownAt)
+
+        /// <summary>
+        /// The same, with every path it is about read as one below the given
+        /// path: a storage's "/notes" as "/shared/notes" where the storage is
+        /// shown at "/shared". One made without <see cref="About"/> stays as it is.
+        /// </summary>
+        public VirtualFileSystemException Below(VirtualPath ShownAt)
+
+            => template is null || ShownAt.IsRoot
+                   ? this
+                   : new (Error,
+                          template,
+                          [ .. arguments.Select(argument => argument is VirtualPath path
+                                                                ? ShownAt.Append(path)
+                                                                : argument) ]);
+
+        #endregion
 
     }
 

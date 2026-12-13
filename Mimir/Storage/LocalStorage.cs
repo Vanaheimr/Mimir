@@ -128,7 +128,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                    if (!System.IO.Directory.Exists(physical))
                        throw File.Exists(physical)
-                                 ? Error(VirtualFileSystemError.NotADirectory, $"'{Directory}' is a file, not a directory.")
+                                 ? Error(VirtualFileSystemError.NotADirectory, "'{0}' is a file, not a directory.", Directory)
                                  : NotFound(Directory);
 
                    var entries = new List<StorageEntry>();
@@ -161,7 +161,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    var physical = Physical(File);
 
                    if (Directory.Exists(physical))
-                       throw Error(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+                       throw Error(VirtualFileSystemError.IsADirectory, "'{0}' is a directory, not a file.", File);
 
                    if (!System.IO.File.Exists(physical))
                        throw NotFound(File);
@@ -202,11 +202,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 if (!Directory.Exists(parent))
                     throw System.IO.File.Exists(parent)
-                              ? Error(VirtualFileSystemError.NotADirectory, $"'{File.Parent}' is a file, not a directory.")
-                              : Error(VirtualFileSystemError.ParentMissing, $"There is no directory '{File.Parent}' to write '{File.Name}' into.");
+                              ? Error(VirtualFileSystemError.NotADirectory, "'{0}' is a file, not a directory.", File.Parent)
+                              : VirtualFileSystemException.NoDirectory(File.Parent, $"write '{File.Name}' into");
 
                 if (Directory.Exists(target))
-                    throw Error(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+                    throw Error(VirtualFileSystemError.IsADirectory, "'{0}' is a directory, not a file.", File);
 
                 if (!Overwrite && System.IO.File.Exists(target))
                     throw AlreadyExists(File);
@@ -289,8 +289,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                    if (!System.IO.Directory.Exists(parent))
                        throw File.Exists(parent)
-                                 ? Error(VirtualFileSystemError.NotADirectory, $"'{Directory.Parent}' is a file, not a directory.")
-                                 : Error(VirtualFileSystemError.ParentMissing, $"There is no directory '{Directory.Parent}' to make '{Directory.Name}' in.");
+                                 ? Error(VirtualFileSystemError.NotADirectory, "'{0}' is a file, not a directory.", Directory.Parent)
+                                 : VirtualFileSystemException.NoDirectory(Directory.Parent, $"make '{Directory.Name}' in");
 
                    System.IO.Directory.CreateDirectory(physical);
 
@@ -319,7 +319,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 {
 
                     if (!Recursive && Directory.EnumerateFileSystemEntries(physical).Any())
-                        throw Error(VirtualFileSystemError.NotEmpty, $"'{Path}' is not empty.");
+                        throw Error(VirtualFileSystemError.NotEmpty, "'{0}' is not empty.", Path);
 
                     // Does not follow links inside it: a link is removed, not
                     // what it points to.
@@ -359,7 +359,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                        throw Error(VirtualFileSystemError.AccessDenied, "The root of a storage cannot be moved, nor replaced.");
 
                    if (To.StartsWith(From) && To != From)
-                       throw Error(VirtualFileSystemError.InvalidPath, $"'{From}' cannot move into itself.");
+                       throw Error(VirtualFileSystemError.InvalidPath, "'{0}' cannot move into itself.", From);
 
                    var source  = Physical(From);
                    var target  = Physical(To);
@@ -372,8 +372,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                    if (!Directory.Exists(parent))
                        throw File.Exists(parent)
-                                 ? Error(VirtualFileSystemError.NotADirectory, $"'{To.Parent}' is a file, not a directory.")
-                                 : Error(VirtualFileSystemError.ParentMissing, $"There is no directory '{To.Parent}' to move '{From.Name}' into.");
+                                 ? Error(VirtualFileSystemError.NotADirectory, "'{0}' is a file, not a directory.", To.Parent)
+                                 : VirtualFileSystemException.NoDirectory(To.Parent, $"move '{From.Name}' into");
 
                    if (From == To)
                        return Stat(To, target)!;
@@ -410,7 +410,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             {
 
                 if (!CreateRoot)
-                    throw Error(VirtualFileSystemError.Unavailable, $"The directory '{RootDirectory}' is not there - a disk not mounted?");
+                    throw Error(VirtualFileSystemError.Unavailable, "The directory '{0}' is not there - a disk not mounted?", RootDirectory);
 
                 Directory.CreateDirectory(RootDirectory);
 
@@ -503,7 +503,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             => Exception switch {
                    VirtualFileSystemException translated                    => translated,
                    FileNotFoundException or DirectoryNotFoundException      => NotFound(Path),
-                   UnauthorizedAccessException                              => Error(VirtualFileSystemError.AccessDenied, $"The server may not do that with '{Path}': {Exception.Message}"),
+                   UnauthorizedAccessException                              => Error(VirtualFileSystemError.AccessDenied, "The server may not do that with '{0}': {1}", Path, Exception.Message),
                    _                                                        => null
                };
 
@@ -512,17 +512,18 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #region (private static) Error(...) / NotFound(...) / AlreadyExists(...)
 
         private static VirtualFileSystemException Error(VirtualFileSystemError  Error,
-                                                        String                  Message)
+                                                        String                  Template,
+                                                        params Object?[]        Arguments)
 
-            => new (Error, Message);
+            => VirtualFileSystemException.About(Error, Template, Arguments);
 
         private static VirtualFileSystemException NotFound(VirtualPath Path)
 
-            => new (VirtualFileSystemError.NotFound, $"There is nothing at '{Path}'.");
+            => Error(VirtualFileSystemError.NotFound, "There is nothing at '{0}'.", Path);
 
         private static VirtualFileSystemException AlreadyExists(VirtualPath Path)
 
-            => new (VirtualFileSystemError.AlreadyExists, $"There is something at '{Path}' already.");
+            => Error(VirtualFileSystemError.AlreadyExists, "There is something at '{0}' already.", Path);
 
         #endregion
 

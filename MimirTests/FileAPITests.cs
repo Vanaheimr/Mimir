@@ -149,7 +149,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         #region Signing in
 
         [Test]
-        public async Task WithoutLogin_IsUnauthorized_AndOnlyNonBrowsersAreChallenged()
+        public async Task WithoutLogin_IsUnauthorized_AndOnlyNonBrowsersAreChallengedForBasic()
         {
 
             using var client  = new HttpClient { BaseAddress = Base };
@@ -165,7 +165,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             using var browser = await client.SendAsync(request);
 
             Assert.That(browser.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
-            Assert.That(browser.Headers.WwwAuthenticate, Is.Empty);
+            Assert.That(browser.Headers.WwwAuthenticate.Single().Scheme, Is.EqualTo("MimirSession"), "RFC 9110 wants a challenge - one no browser has a dialog for");
 
         }
 
@@ -178,7 +178,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             using var client  = new HttpClient(handler) { BaseAddress = Base };
 
             using (var wrong = await client.PostAsync("api/v1/session", new StringContent("{\"login\":\"alice\",\"password\":\"nope\"}", Encoding.UTF8, "application/json")))
-                Assert.That(wrong.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+            {
+                Assert.That(wrong.StatusCode,               Is.EqualTo(HttpStatusCode.Unauthorized));
+                Assert.That(wrong.Headers.WwwAuthenticate,  Is.Not.Empty);
+            }
 
             using (var right = await client.PostAsync("api/v1/session", new StringContent("{\"login\":\"alice\",\"password\":\"alices-password\"}", Encoding.UTF8, "application/json")))
             {
@@ -544,6 +547,23 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
             Assert.That(await client.GetStringAsync(Files("/home/a.txt")), Is.EqualTo("three"));
 
+            // If-Unmodified-Since, for clients that guard with dates: a date
+            // before the file's Last-Modified is 412, the file's own date goes
+            // through, and where there is no file the field is ignored.
+            using var dated     = await client.GetAsync(Files("/home/a.txt"));
+            var       modified  = dated.Content.Headers.LastModified!.Value;
+
+            using (var older = await Put(client, "/home/a.txt", Encoding.UTF8.GetBytes("four"), request => request.Headers.IfUnmodifiedSince = modified.AddSeconds(-1)))
+                Assert.That(older.StatusCode, Is.EqualTo(HttpStatusCode.PreconditionFailed));
+
+            Assert.That(await client.GetStringAsync(Files("/home/a.txt")), Is.EqualTo("three"));
+
+            using (var same = await Put(client, "/home/a.txt", Encoding.UTF8.GetBytes("four"), request => request.Headers.IfUnmodifiedSince = modified))
+                Assert.That(same.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+
+            using (var none = await Put(client, "/home/dated.txt", Encoding.UTF8.GetBytes("five"), request => request.Headers.IfUnmodifiedSince = modified.AddYears(-1)))
+                Assert.That(none.StatusCode, Is.EqualTo(HttpStatusCode.Created));
+
             using (var empty = await Put(client, "/home/empty.txt", []))
                 Assert.That(empty.StatusCode, Is.EqualTo(HttpStatusCode.Created));
 
@@ -647,6 +667,85 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
             using (var nonsense = await client.PostAsync("api/v1/move", new StringContent("{\"from\":\"/home/b.txt\"}", Encoding.UTF8, "application/json")))
                 Assert.That(nonsense.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest));
+
+        }
+
+        #endregion
+
+        #region Errors
+
+        /// <summary>
+        /// A storage knows only its own paths; the message names them as the
+        /// login sees them - below the mount, below /home - in the same words
+        /// whether the storage or the view found it out.
+        /// </summary>
+        [Test]
+        public async Task ErrorMessages_NameThePaths_AsTheLoginSeesThem()
+        {
+
+            using var client = Alice();
+
+            async Task<(HttpStatusCode Status, String Error, String Message)> Answer(HttpResponseMessage Response)
+            {
+                using var json = await JSON(Response);
+                return (Response.StatusCode,
+                        json.RootElement.GetProperty("error").  GetString()!,
+                        json.RootElement.GetProperty("message").GetString()!);
+            }
+
+            using (var inMount = await Put(client, "/photos/no-such/x.txt", [ 1 ]))
+                Assert.That(await Answer(inMount), Is.EqualTo((HttpStatusCode.Conflict, "ParentMissing", "There is no directory '/photos/no-such' to write 'x.txt' into.")));
+
+            using (var inHome = await Put(client, "/home/no-such/x.txt", [ 1 ]))
+                Assert.That(await Answer(inHome), Is.EqualTo((HttpStatusCode.Conflict, "ParentMissing", "There is no directory '/home/no-such' to write 'x.txt' into.")));
+
+            using (var madeUp = await Put(client, "/no-such/x.txt", [ 1 ]))
+                Assert.That(await Answer(madeUp), Is.EqualTo((HttpStatusCode.Conflict, "ParentMissing", "There is no directory '/no-such' to write 'x.txt' into.")));
+
+            using (var mkdir = await client.PostAsync("api/v1/folders/photos/no-such/inner", null))
+                Assert.That((await Answer(mkdir)).Message, Is.EqualTo("There is no directory '/photos/no-such' to make 'inner' in."));
+
+            (await client.PostAsync("api/v1/folders/photos/full", null)).Dispose();
+            (await Put(client, "/photos/full/a.txt", [ 1 ])).Dispose();
+
+            using (var notEmpty = await client.DeleteAsync(Files("/photos/full")))
+                Assert.That(await Answer(notEmpty), Is.EqualTo((HttpStatusCode.Conflict, "NotEmpty", "'/photos/full' is not empty.")));
+
+            using (var nothing = await client.GetAsync(Files("/photos/full/b.txt")))
+                Assert.That(await Answer(nothing), Is.EqualTo((HttpStatusCode.NotFound, "NotFound", "There is nothing at '/photos/full/b.txt'.")));
+
+            using (var belowAFile = await client.GetAsync(List("/photos/full/a.txt/deeper")))
+                Assert.That((await Answer(belowAFile)).Message, Is.EqualTo("There is nothing at '/photos/full/a.txt/deeper'."));
+
+        }
+
+        /// <summary>
+        /// What Hermod refuses before Mimir sees it - an encoded '/' or '\', a
+        /// control character - is answered below /api in the API's JSON error,
+        /// and elsewhere as Hermod answers it.
+        /// </summary>
+        [TestCase("a%2Fb")]
+        [TestCase("a%5Cb")]
+        [TestCase("a%01b")]
+        public async Task RefusedPaths_BelowTheAPI_GetTheJSONError(String Name)
+        {
+
+            using var client = Alice();
+
+            using (var api = await client.GetAsync("api/v1/files/photos/" + Name))
+            {
+                Assert.That(api.StatusCode,                         Is.EqualTo(HttpStatusCode.BadRequest));
+                Assert.That(api.Content.Headers.ContentType?.MediaType, Is.EqualTo("application/json"));
+                using var json = await JSON(api);
+                Assert.That(json.RootElement.GetProperty("error").GetString(),   Is.EqualTo("InvalidPath"));
+                Assert.That(json.RootElement.GetProperty("message").GetString(), Is.Not.Empty);
+            }
+
+            using (var page = await client.GetAsync("files/" + Name))
+            {
+                Assert.That(page.StatusCode,                             Is.EqualTo(HttpStatusCode.BadRequest));
+                Assert.That(page.Content.Headers.ContentType?.MediaType, Is.Not.EqualTo("application/json"));
+            }
 
         }
 

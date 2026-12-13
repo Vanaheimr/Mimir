@@ -266,6 +266,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private void MapAPI()
         {
 
+            // What Hermod refuses before any handler sees it - an encoded '/'
+            // or '\' in a segment, a control character - is answered below
+            // /api in the API's own JSON error, like every other error there.
+            HTTPServer.FormatRefusal = RefusalJSON;
+
             var api = HTTPServer.AddHTTPAPI(APIRoot);
 
             api.AddHandler(HTTPPath.Root + "v1/status",
@@ -395,6 +400,38 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                 new JProperty("message",  Message)
                             ),
                             Decorate);
+
+        #endregion
+
+        #region (private static) RefusalJSON(RequestTarget, StatusCode, Description)
+
+        /// <summary>
+        /// The JSON error for a request Hermod refused while it read it, where
+        /// it was one for the API; null leaves Hermod's plain text to the rest.
+        /// </summary>
+        private static (HTTPContentType, Byte[])? RefusalJSON(String?         RequestTarget,
+                                                               HTTPStatusCode  StatusCode,
+                                                               String          Description)
+        {
+
+            var api = APIRoot.ToString();
+
+            if (RequestTarget is null ||
+                !RequestTarget.StartsWith(api, StringComparison.Ordinal) ||
+                (RequestTarget.Length > api.Length && RequestTarget[api.Length] is not ('/' or '?')))
+                return null;
+
+            var error = Description.Contains("request-target", StringComparison.OrdinalIgnoreCase)
+                            ? VirtualFileSystemError.InvalidPath.ToString()
+                            : StatusCode.Name.Replace(" ", "").Replace("-", "");
+
+            return (HTTPContentType.Application.JSON_UTF8,
+                    Encoding.UTF8.GetBytes(new JObject(
+                        new JProperty("error",    error),
+                        new JProperty("message",  Description)
+                    ).ToString(Formatting.None)));
+
+        }
 
         #endregion
 

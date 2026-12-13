@@ -116,7 +116,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                     return VirtualDirectory(synthetic.Path);
 
                 case Stored stored:
-                    var entry = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false)
+                    var entry = await Shown(stored, () => stored.Storage.StatAsync(stored.Inside, CancellationToken)).ConfigureAwait(false)
                                     ?? throw NotFound(Path);
                     return Entry(stored, Path, entry);
 
@@ -145,7 +145,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                     return await ListVirtual(synthetic.Path, CancellationToken).ConfigureAwait(false);
 
                 case Stored stored:
-                    var entries = await stored.Storage.ListAsync(stored.Inside, CancellationToken).ConfigureAwait(false);
+                    var entries = await Shown(stored, () => stored.Storage.ListAsync(stored.Inside, CancellationToken)).ConfigureAwait(false);
                     return [ .. entries.Select (entry => Entry(stored, Directory.Combine(entry.Name), entry)).
                                         OrderBy(entry => entry.Name, StringComparer.Ordinal) ];
 
@@ -167,7 +167,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                CancellationToken  CancellationToken = default)
 
             => Resolve(File) switch {
-                   Stored stored  => stored.Storage.OpenReadAsync(stored.Inside, CancellationToken),
+                   Stored stored  => Shown(stored, () => stored.Storage.OpenReadAsync(stored.Inside, CancellationToken)),
                    _              => throw new VirtualFileSystemException(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.")
                };
 
@@ -188,12 +188,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                      CancellationToken  CancellationToken = default)
         {
 
-            var stored = Writable(ResolveForCreate(File), "write");
+            var stored = Writable(ResolveForCreate(File, $"write '{File.Name}' into"), "write");
 
             if (stored.IsStorageRoot)
                 throw new VirtualFileSystemException(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
 
-            var entry = await stored.Storage.WriteAsync(stored.Inside, Content, Overwrite, CancellationToken).ConfigureAwait(false);
+            var entry = await Shown(stored, () => stored.Storage.WriteAsync(stored.Inside, Content, Overwrite, CancellationToken)).ConfigureAwait(false);
 
             return Entry(stored, File, entry);
 
@@ -210,13 +210,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                                CancellationToken  CancellationToken = default)
         {
 
-            var target = ResolveForCreate(Directory);
+            var target = ResolveForCreate(Directory, $"make '{Directory.Name}' in");
 
             if (target is Synthetic || target is Stored { IsStorageRoot: true })
                 throw new VirtualFileSystemException(VirtualFileSystemError.AlreadyExists, $"There is something at '{Directory}' already.");
 
             var stored = Writable(target, "make directories");
-            var entry  = await stored.Storage.CreateDirectoryAsync(stored.Inside, CancellationToken).ConfigureAwait(false);
+            var entry  = await Shown(stored, () => stored.Storage.CreateDirectoryAsync(stored.Inside, CancellationToken)).ConfigureAwait(false);
 
             return Entry(stored, Directory, entry);
 
@@ -237,7 +237,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var stored = Removable(Resolve(Path), "remove");
 
-            await stored.Storage.DeleteAsync(stored.Inside, Recursive, CancellationToken).ConfigureAwait(false);
+            await Shown(stored, async () => { await stored.Storage.DeleteAsync(stored.Inside, Recursive, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
 
         }
 
@@ -257,7 +257,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         {
 
             var source  = Removable(Resolve(From), "move");
-            var target  = ResolveForCreate(To);
+            var target  = ResolveForCreate(To, $"move '{From.Name}' into");
 
             if (target is Synthetic || target is Stored { IsStorageRoot: true })
                 throw new VirtualFileSystemException(VirtualFileSystemError.AccessDenied, $"'{To}' is {What(target)}, and cannot be replaced.");
@@ -269,7 +269,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                      $"'{From}' and '{To}' are in different places ({source.ShownAt} and {destination.ShownAt}): " +
                                                       "copy, then remove, instead of moving.");
 
-            var entry = await source.Storage.MoveAsync(source.Inside, destination.Inside, Overwrite, CancellationToken).ConfigureAwait(false);
+            var entry = await Shown(source, () => source.Storage.MoveAsync(source.Inside, destination.Inside, Overwrite, CancellationToken)).ConfigureAwait(false);
 
             return Entry(destination, To, entry);
 
@@ -278,7 +278,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
-        #region (private) Resolve(Path) / ResolveForCreate(Path)
+        #region (private) Resolve(Path) / ResolveForCreate(Path, Doing)
 
         /// <summary>
         /// What the path is in this view - or NotFound, also for what this
@@ -324,7 +324,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// Mimir's own, the answer is that nothing can go there - not that
         /// there is nothing.
         /// </summary>
-        private Target ResolveForCreate(VirtualPath Path)
+        /// <param name="Path">Where something is to be made.</param>
+        /// <param name="Doing">What is to be done there, with the name - "write 'a.txt' into" - for the words where its directory is not there.</param>
+        private Target ResolveForCreate(VirtualPath  Path,
+                                        String       Doing)
         {
 
             try
@@ -342,8 +345,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 }
                 catch (VirtualFileSystemException)
                 {
-                    throw new VirtualFileSystemException(VirtualFileSystemError.ParentMissing,
-                                                         $"There is no directory '{Path.Parent}' to put '{Path.Name}' into.");
+                    throw VirtualFileSystemException.NoDirectory(Path.Parent, Doing);
                 }
 
                 if (parent is Synthetic)
@@ -351,6 +353,37 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                          $"Nothing can be put into '{Path.Parent}', which holds only {(Path.Parent.IsRoot ? "'/home' and " : "")}mounts.");
 
                 throw;
+
+            }
+
+        }
+
+        #endregion
+
+        #region (private static) Shown(Stored, Operation)
+
+        /// <summary>
+        /// What the storage does, and where it refuses, its refusal with the
+        /// paths where this login sees them: a storage knows only its own
+        /// "/notes", which is "/shared/notes" here.
+        /// </summary>
+        private static async ValueTask<T> Shown<T>(Stored                Stored,
+                                                   Func<ValueTask<T>>    Operation)
+        {
+
+            try
+            {
+                return await Operation().ConfigureAwait(false);
+            }
+            catch (VirtualFileSystemException e)
+            {
+
+                var shown = e.Below(Stored.ShownAt);
+
+                if (ReferenceEquals(shown, e))
+                    throw;
+
+                throw shown;
 
             }
 
