@@ -1,7 +1,8 @@
 # Mimir
 
-The server side of a file server in the spirit of Dropbox and ownCloud, as a
-.NET library: a virtual file system that shows every login its own private
+<img src="artwork/mímisbrunnr.png" alt="mímisbrunnr" />
+
+The server side of a file server: a virtual file system that shows every login its own private
 directory and the server's shared directories it may see, and an HTTP server —
 [Hermod](https://github.com/Vanaheimr/Hermod) — with a browser frontend for it.
 
@@ -55,19 +56,32 @@ file system as the login sees it, each segment percent-encoded on its own.
 | `GET session` / `DELETE session` | who is signed in / signing out |
 | `GET list/{path}` | the entry, and for a directory what is in it |
 | `GET`, `HEAD files/{path}` | a file: one byte range with `Range`, `304` with `If-None-Match` or `If-Modified-Since`, `412` with `If-Match`; `?download` to save rather than show |
-| `PUT files/{path}` | upload, streamed to the disk and put in place once complete; `If-None-Match: *` only where nothing is, `If-Match` only over that version |
+| `PUT files/{path}` | upload, streamed to the disk and put in place once complete; `If-None-Match: *` only where nothing is, `If-Match` only over that version, `If-Unmodified-Since` only over a file not changed since — `412` otherwise |
 | `DELETE files/{path}` | a file or an empty directory; `?recursive` for one that is not |
 | `POST folders/{path}` | a new directory |
 | `POST move` `{"from", "to", "overwrite"}` | rename or move, within one mount |
 
+A listing is `{"path": "/photos", "entry": {...}, "entries": [{...}, ...]}`,
+`entries` only for a directory and sorted by name. Every entry is
+`{"name", "path", "type", "modified", "canWrite", "canRemove"}`, a file's also
+with `"size"` and `"etag"`; `type` is `file`, `directory`, `home` (`/home`),
+`mount` (a mount point) or `virtual` (a directory of Mimir's own, such as `/`).
+Upload, new directory and move answer with the entry they made.
+
 Errors are `{"error": "NotFound", "message": "..."}` with the status code that
 fits: `400` for a path that is none, `403` for no access, `404`, `409` for what
 exists already, is missing its parent or is not empty, `503` for a mount whose
-disk is not there.
+disk is not there. Every error below `/api` is one of these — also a path
+refused before Mimir reads it, such as one with an encoded `/` in a segment
+(`400`, `InvalidPath`). A move from one mount to another is `409` `CrossMount`:
+copy, then remove. Removing or moving a mount point, `/home` or a directory of
+Mimir's own, or moving something onto one, is `403` `AccessDenied`. The
+message names every path as the login sees it.
 
 Clients that are no browser send their login with every request, as HTTP
 Basic — and only they are challenged for it, so that no browser shows its own
-password dialog. Five wrong passwords from an address are free; after that it
+password dialog; a `401` to a browser challenges for `MimirSession`, the
+sign-in of `POST session`, for which browsers have no dialog. Five wrong passwords from an address are free; after that it
 waits, doubling up to a quarter of an hour. A request that changes something
 is refused when a browser says it comes from another site (`Sec-Fetch-Site`,
 `Origin`). Files are shown in the browser only where that runs nothing —
