@@ -118,6 +118,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region Events
+
+        /// <summary>
+        /// A login was added, changed - its password, its groups - or removed:
+        /// its name, once the change is saved. Raised outside the lock, so that
+        /// a handler may ask this again; what it finds is the state after the
+        /// change. Whoever keeps a login signed in for longer than one request
+        /// - a session over SSH - checks it again here.
+        /// </summary>
+        public event Action<String>?   Changed;
+
+        #endregion
+
         #region Constructor(s)
 
         /// <summary>
@@ -251,22 +264,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var groups = CheckedGroups(Groups);
 
+            Account account;
+
             lock (padlock)
             {
 
                 if (Find(Login) is not null)
                     throw new ArgumentException($"There is a login '{Login}' already.", nameof(Login));
 
-                var account = new Account(Login,
+                account = new Account(Login,
                                           Password is not null ? SecurePassword.Create(Password) : (SecurePassword?) null,
                                           groups,
                                           DateTimeOffset.UtcNow);
 
                 Replace([ .. accounts, account ]);
 
-                return account;
-
             }
+
+            Raise(Login);
+
+            return account;
 
         }
 
@@ -320,9 +337,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 Replace([ .. accounts.Where(account => account.Login != Login) ]);
 
-                return true;
-
             }
+
+            Raise(Login);
+
+            return true;
 
         }
 
@@ -335,16 +354,46 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                Func<Account, Account> Changed)
         {
 
+            Account changed;
+
             lock (padlock)
             {
 
                 var account = Find(Login) ?? throw new ArgumentException($"There is no login '{Login}'.", nameof(Login));
-                var changed = Changed(account);
+
+                changed = Changed(account);
 
                 Replace([ .. accounts.Where(other => other.Login != Login), changed ]);
 
-                return changed;
+            }
 
+            Raise(Login);
+
+            return changed;
+
+        }
+
+        #endregion
+
+        #region (private) Raise(Login)
+
+        /// <summary>
+        /// Tell every handler of <see cref="Changed"/>; one that throws keeps
+        /// neither the change nor the other handlers from happening.
+        /// </summary>
+        private void Raise(String Login)
+        {
+
+            foreach (var handler in Changed?.GetInvocationList().Cast<Action<String>>() ?? [])
+            {
+                try
+                {
+                    handler(Login);
+                }
+                catch
+                {
+                    // The change is made and saved; a handler that failed is its own problem.
+                }
             }
 
         }

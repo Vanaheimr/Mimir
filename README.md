@@ -11,9 +11,10 @@ repository as a submodule beside Hermod and Styx.
 
 > **Status: early.** The virtual file system, logins, mounts, the HTTP API
 > — signing in, listing, downloading with ranges, streamed uploads, folders,
-> removing and moving — and a file browser on it are there and tested. Share
-> links, WebDAV, SFTP/FISH and sync are the next phases. Clients for Windows,
-> macOS and Linux are planned as sister projects.
+> removing and moving — a file browser on it, and an SSH server for the
+> administrators' command line are there and tested. Share links, WebDAV,
+> SFTP and sync are the next phases. Clients for Windows, macOS and Linux are
+> planned as sister projects.
 
 ## What is where
 
@@ -23,6 +24,7 @@ repository as a submodule beside Hermod and Styx.
 | `Mimir/Storage/` | `IStorage` and its two implementations: `LocalStorage` (a directory on disk, jailed: no link below it is followed, writes are atomic) and `MemoryStorage` (for tests) |
 | `Mimir/Accounts/` | the logins in `users.json`, passwords as PBKDF2 PHC strings via Hermod's `SecurePassword` |
 | `Mimir/Mounts/` | the mounts in `mounts.json`, with grants for a login, `@group` or `*`, read or read-write |
+| `Mimir/SSH/` | `MimirSshServer`: Hermod's SSH server, public keys only, with `SshKeys` — one OpenSSH authorized_keys file per login. See below |
 | `Mimir/Server/` | `MimirServer`: Hermod's HTTP server, the API under `/api` (sessions in `MimirServer.Session.cs`, files in `MimirServer.Files.cs`), and the frontend as a single-page application with a strict CSP; `SessionStore`, `LoginThrottle`, and `FileHTTP` for ranges and preconditions |
 | `Frontend/` | the web frontend: TypeScript, SCSS, webpack — no framework. Built by `Mimir.csproj` and embedded into the assembly. See below |
 | `MimirTests/` | NUnit tests of all of the above |
@@ -75,6 +77,30 @@ is a download.
 Sessions live in memory: a restart signs everybody out. They end after 12
 hours unused and after 30 days at the latest, and at once when their login is
 removed or gets a new password.
+
+## SSH
+
+`MimirSshServer.Start(new MimirSshServerOptions { FileSystem, Keys, HostKey, ... })`
+starts Hermod's SSH server for the logins of the file system:
+
+- **Public keys only**, each login's in a file of its own in `SshKeys`'
+  directory, as OpenSSH's authorized_keys has them — options such as
+  `from=`, `restrict` or `expiry-time` included. A key file lets nobody in on
+  its own: the login has to exist as well.
+- **A shell channel** goes to the `ShellHandler` — in MimirCLI, its command
+  line — for the logins of `ShellGroup` (`admins`) alone. Nobody gets a shell
+  of the machine, an `exec` of a command of their choosing, or a tunnel; a
+  login outside the group is turned away right after it signed in. SFTP for
+  every login comes on the same port in a later phase.
+- **What let a login in is asked again** whenever it or its keys change
+  through `Accounts` or `SshKeys` — both raise `Changed`: a removed login, one
+  taken out of the group, a key taken away end the sessions it has open at
+  once, and every new shell asks again before it begins. A new password
+  leaves a session signed in with a key alone.
+- `Port` is the one bound (give 0 for the system's choice), `HostKey` the
+  fingerprint as ssh shows it, `KnownHostsLine(host)` the line a client's
+  known_hosts needs, `Sessions` who is signed in, `End(login, because)` ends
+  theirs.
 
 ## The file browser
 
