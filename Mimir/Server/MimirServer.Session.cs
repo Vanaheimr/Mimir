@@ -1,0 +1,463 @@
+/*
+ * Copyright (c) 2010-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of Vanaheimr Mimir <https://www.github.com/Vanaheimr/Mimir>
+ *
+ * Licensed under the Affero GPL license, Version 3.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.gnu.org/licenses/agpl.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+
+using Newtonsoft.Json.Linq;
+
+using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+
+#endregion
+
+namespace org.GraphDefined.Vanaheimr.Mimir
+{
+
+    /// <summary>
+    /// Signing in: a session cookie for the browser, HTTP Basic for every
+    /// other client - and what both have to get past.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// POST /api/v1/session with {"login", "password"} signs a browser in, GET
+    /// says who is signed in, DELETE signs out. The cookie is HttpOnly, Secure
+    /// over TLS (and then named with the __Host- prefix, which pins it to this
+    /// host and path) and SameSite=Strict.
+    /// </para>
+    /// <para>
+    /// Clients that are no browser - curl, a sync client, later the WebDAV
+    /// mounts of the operating systems - send their login with every request,
+    /// as HTTP Basic. Only they are challenged for it: a browser that receives
+    /// a Basic challenge asks with a dialog of its own, and then sends what was
+    /// typed there to this server from every page that links to it.
+    /// </para>
+    /// <para>
+    /// Against requests a foreign page makes the browser send - a form posted
+    /// to this server, a script's fetch - every request that changes something
+    /// has to come from this server's own pages: Sec-Fetch-Site, which every
+    /// current browser sends, must not say cross-site or same-site, and an
+    /// Origin, where there is one, must be this server. Clients that are no
+    /// browser send neither.
+    /// </para>
+    /// </remarks>
+    public sealed partial class MimirServer
+    {
+
+        #region Data
+
+        /// <summary>
+        /// Who a request is from: the login, and the session where it came with one.
+        /// </summary>
+        private sealed record Authenticated(Account   Account,
+                                            Session?  Session);
+
+        /// <summary>
+        /// Basic credentials checked lately: PBKDF2 at 600 000 iterations is a
+        /// third of a second, and a client that sends its login with every
+        /// request would pay it for every request. Keyed by a hash of login and
+        /// password, so the passwords are not kept; the password hash of the
+        /// login is kept beside it, so a new password ends it.
+        /// </summary>
+        private readonly ConcurrentDictionary<String, (String Stamp, DateTimeOffset Until)> basicCache = new (StringComparer.Ordinal);
+
+        private static readonly TimeSpan BasicCacheTime = TimeSpan.FromMinutes(5);
+
+        #endregion
+
+        #region Properties
+
+        /// <summary>
+        /// The name of the session cookie: with the __Host- prefix over TLS,
+        /// which a browser accepts only from a secure origin and only for this
+        /// host.
+        /// </summary>
+        public String CookieName
+            => UsesTLS ? "__Host-mimir-session" : "mimir-session";
+
+        #endregion
+
+
+        #region (private) MapSession(API)
+
+        private void MapSession(HTTPAPI API)
+        {
+
+            API.AddHandler(HTTPPath.Root + "v1/session",  SignIn,                                    HTTPMethod.POST);
+            API.AddHandler(HTTPPath.Root + "v1/session",  Protected(GetSession, Changes: false),     HTTPMethod.GET);
+            API.AddHandler(HTTPPath.Root + "v1/session",  SignOut,                                   HTTPMethod.DELETE);
+
+        }
+
+        #endregion
+
+        #region (private) SignIn(Request)
+
+        private async Task<HTTPResponse> SignIn(HTTPRequest Request)
+        {
+
+            if (IsCrossSite(Request))
+                return CrossSite(Request);
+
+            var address = RemoteAddress(Request);
+
+            if (throttle.IsBlocked(address, out var retryAfter))
+                return TooManyAttempts(Request, retryAfter);
+
+            var json      = await ReadJSON(Request).ConfigureAwait(false);
+            var login     = (json?["login"]    as JValue)?.Value as String;
+            var password  = (json?["password"] as JValue)?.Value as String;
+
+            if (login is null || password is null)
+                return Error(Request, HTTPStatusCode.BadRequest, "BadRequest", "Sign in with {\"login\": \"...\", \"password\": \"...\"}.");
+
+            if (FileSystem.Accounts.Authenticate(login, password) is not Account account)
+            {
+
+                throttle.Failed(address);
+                Options.Logger.Log(LogLevel.Warning, $"Sign-in as '{Printable(login)}' from {address} failed: wrong login or password.");
+
+                return Error(Request, HTTPStatusCode.Unauthorized, "Unauthorized", "Wrong login or password.");
+
+            }
+
+            throttle.Succeeded(address);
+
+            var session = Sessions.Create(account, address);
+
+            Options.Logger.Log(LogLevel.Info, $"'{account.Login}' signed in from {address}.");
+
+            return JSONResponse(Request,
+                                HTTPStatusCode.OK,
+                                SessionJSON(account, session),
+                                response => response.SetCookie = HTTPCookies.Create(SessionCookie(session.Token, Options.SessionMaxAge)));
+
+        }
+
+        #endregion
+
+        #region (private) GetSession(Request, Who)
+
+        private Task<HTTPResponse> GetSession(HTTPRequest    Request,
+                                              Authenticated  Who)
+
+            => Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, SessionJSON(Who.Account, Who.Session)));
+
+        #endregion
+
+        #region (private) SignOut(Request)
+
+        /// <summary>
+        /// The session ended and its cookie taken back - also for a cookie that
+        /// names no session any more, so that signing out always works.
+        /// </summary>
+        private Task<HTTPResponse> SignOut(HTTPRequest Request)
+        {
+
+            if (IsCrossSite(Request))
+                return Task.FromResult(CrossSite(Request));
+
+            if (CookieToken(Request) is String token &&
+                Sessions.Find(token, FileSystem.Accounts) is (Session session, _))
+            {
+                Sessions.Remove(token);
+                Options.Logger.Log(LogLevel.Info, $"'{session.Login}' signed out.");
+            }
+
+            return Task.FromResult(NoContent(Request, response => response.SetCookie = HTTPCookies.Create(SessionCookie("", TimeSpan.Zero))));
+
+        }
+
+        #endregion
+
+
+        #region (private) Protected(Handler, Changes)
+
+        /// <summary>
+        /// A handler that is only for somebody signed in; and, where it changes
+        /// something, only for requests from this server's own pages. A
+        /// VirtualFileSystemException it throws is answered with its status code.
+        /// </summary>
+        private HTTPDelegate Protected(Func<HTTPRequest, Authenticated, Task<HTTPResponse>>  Handler,
+                                       Boolean                                              Changes)
+
+            => async request => {
+
+                   if (Changes && IsCrossSite(request))
+                       return CrossSite(request);
+
+                   if (Authenticate(request, out var who) is HTTPResponse refused)
+                       return refused;
+
+                   try
+                   {
+                       return await Handler(request, who!).ConfigureAwait(false);
+                   }
+                   catch (VirtualFileSystemException e)
+                   {
+                       return FileSystemError(request, e);
+                   }
+
+               };
+
+        #endregion
+
+        #region (private) Authenticate(Request, out Who)
+
+        /// <summary>
+        /// Who sent the request: by its session cookie, or by HTTP Basic. Null
+        /// with Who set, or the answer to send instead.
+        /// </summary>
+        private HTTPResponse? Authenticate(HTTPRequest         Request,
+                                           out Authenticated?  Who)
+        {
+
+            Who = null;
+
+            if (CookieToken(Request) is String token &&
+                Sessions.Find(token, FileSystem.Accounts) is (Session session, Account sessionAccount))
+            {
+                Who = new Authenticated(sessionAccount, session);
+                return null;
+            }
+
+            if (Request.Authorization is HTTPBasicAuthentication basic)
+            {
+
+                var address = RemoteAddress(Request);
+
+                if (throttle.IsBlocked(address, out var retryAfter))
+                    return TooManyAttempts(Request, retryAfter);
+
+                if (CheckBasic(basic.Username, basic.Password) is not Account account)
+                {
+
+                    throttle.Failed(address);
+                    Options.Logger.Log(LogLevel.Warning, $"HTTP Basic as '{Printable(basic.Username)}' from {address} failed: wrong login or password.");
+
+                    return Unauthorized(Request, "Wrong login or password.");
+
+                }
+
+                throttle.Succeeded(address);
+
+                Who = new Authenticated(account, null);
+                return null;
+
+            }
+
+            return Unauthorized(Request, "Sign in first: POST /api/v1/session, or HTTP Basic.");
+
+        }
+
+        #endregion
+
+        #region (private) CheckBasic(Login, Password)
+
+        private Account? CheckBasic(String Login,
+                                    String Password)
+        {
+
+            var key  = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{Login}\0{Password}")));
+            var now  = (Options.Clock ?? TimeProvider.System).GetUtcNow();
+
+            if (basicCache.TryGetValue(key, out var cached) &&
+                cached.Until > now &&
+                FileSystem.Accounts.Find(Login) is Account known &&
+                (known.Password?.ToString() ?? "") == cached.Stamp)
+            {
+                return known;
+            }
+
+            basicCache.TryRemove(key, out _);
+
+            if (FileSystem.Accounts.Authenticate(Login, Password) is not Account account)
+                return null;
+
+            if (basicCache.Count > 1_000)
+                foreach (var (oldKey, old) in basicCache)
+                    if (old.Until <= now)
+                        basicCache.TryRemove(oldKey, out _);
+
+            basicCache[key] = (account.Password?.ToString() ?? "", now + BasicCacheTime);
+
+            return account;
+
+        }
+
+        #endregion
+
+        #region (private) IsCrossSite(Request)
+
+        /// <summary>
+        /// Whether a browser sent the request for a page of another site.
+        /// </summary>
+        private static Boolean IsCrossSite(HTTPRequest Request)
+        {
+
+            var site = Request.GetHeaderField("Sec-Fetch-Site")?.Trim().ToLowerInvariant();
+
+            if (site is "cross-site" or "same-site")
+                return true;
+
+            if (Request.Origin is not String origin)
+                return false;
+
+            if (!Uri.TryCreate(origin.Trim(), UriKind.Absolute, out var uri))
+                return true;
+
+            var host = Request.GetHeaderField("Host")?.Trim();
+
+            return host is null ||
+                   !String.Equals(uri.Authority, host, StringComparison.OrdinalIgnoreCase);
+
+        }
+
+        #endregion
+
+
+        #region (private) CookieToken(Request) / SessionCookie(Token, MaxAge)
+
+        private String? CookieToken(HTTPRequest Request)
+        {
+
+            var value = Request.Cookies.Get(HTTPCookieName.Parse(CookieName))?.Value;
+
+            return String.IsNullOrEmpty(value) ? null : value;
+
+        }
+
+        private HTTPCookie SessionCookie(String    Token,
+                                         TimeSpan  MaxAge)
+
+            => HTTPCookie.Create(HTTPCookieName.Parse(CookieName),
+                                 Token,
+                                 MaxAge:    (Int64) MaxAge.TotalSeconds,
+                                 Path:      "/",
+                                 Secure:    UsesTLS,
+                                 HTTPOnly:  true,
+                                 SameSite:  "Strict");
+
+        #endregion
+
+        #region (private) SessionJSON(Account, Session)
+
+        private JObject SessionJSON(Account   Account,
+                                    Session?  Session)
+        {
+
+            var json = new JObject(
+                           new JProperty("login",   Account.Login),
+                           new JProperty("groups",  new JArray(Account.Groups)),
+                           new JProperty("via",     Session is null ? "basic" : "session")
+                       );
+
+            if (Session is not null)
+                json["expires"] = Sessions.Expires(Session).ToString("o");
+
+            return json;
+
+        }
+
+        #endregion
+
+        #region (private) Unauthorized / TooManyAttempts / CrossSite / FileSystemError
+
+        /// <summary>
+        /// 401 - challenging for HTTP Basic only clients that are no browser,
+        /// which are told by the Sec-Fetch-Site every current browser sends.
+        /// </summary>
+        private HTTPResponse Unauthorized(HTTPRequest  Request,
+                                          String       Message)
+
+            => Error(Request,
+                     HTTPStatusCode.Unauthorized,
+                     "Unauthorized",
+                     Message,
+                     response => {
+                         if (Request.GetHeaderField("Sec-Fetch-Site") is null)
+                             response.Set("WWW-Authenticate", $"Basic realm=\"{Options.ServerName.Replace("\\", "").Replace("\"", "")}\", charset=\"UTF-8\"");
+                     });
+
+        private static HTTPResponse TooManyAttempts(HTTPRequest  Request,
+                                                    TimeSpan     RetryAfter)
+        {
+
+            var seconds = (Int64) Math.Ceiling(RetryAfter.TotalSeconds);
+
+            return Error(Request,
+                         HTTPStatusCode.TooManyRequests,
+                         "TooManyAttempts",
+                         $"Too many wrong passwords from this address: try again in {seconds} seconds.",
+                         response => response.Set("Retry-After", seconds.ToString()));
+
+        }
+
+        private static HTTPResponse CrossSite(HTTPRequest Request)
+
+            => Error(Request,
+                     HTTPStatusCode.Forbidden,
+                     "CrossSite",
+                     "A request that changes something has to come from this server's own pages.");
+
+        /// <summary>
+        /// What the virtual file system refused, with its HTTP status code.
+        /// </summary>
+        private static HTTPResponse FileSystemError(HTTPRequest                 Request,
+                                                    VirtualFileSystemException  Exception)
+
+            => Error(Request,
+                     Exception.Error switch {
+                         VirtualFileSystemError.NotFound       => HTTPStatusCode.NotFound,
+                         VirtualFileSystemError.AccessDenied   => HTTPStatusCode.Forbidden,
+                         VirtualFileSystemError.InvalidPath    => HTTPStatusCode.BadRequest,
+                         VirtualFileSystemError.Unavailable    => HTTPStatusCode.ServiceUnavailable,
+                         _                                     => HTTPStatusCode.Conflict
+                     },
+                     Exception.Error.ToString(),
+                     Exception.Message);
+
+        #endregion
+
+        #region (private static) RemoteAddress(Request) / Printable(Text)
+
+        private static String RemoteAddress(HTTPRequest Request)
+
+            => Request.RemoteSocket.IPAddress.ToString();
+
+        /// <summary>
+        /// Something a client sent, fit for a log line: no line breaks or other
+        /// control characters, and not longer than a login can be.
+        /// </summary>
+        private static String Printable(String Text)
+        {
+
+            var printable = new String([ .. Text.Where(c => !Char.IsControl(c)) ]);
+
+            return printable.Length > 40
+                       ? printable[..40] + "..."
+                       : printable;
+
+        }
+
+        #endregion
+
+    }
+
+}

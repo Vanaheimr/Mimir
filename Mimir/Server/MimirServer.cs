@@ -75,6 +75,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public ILogger                     Logger              { get; init; } = NullLogger.Instance;
 
+        /// <summary>
+        /// How long a browser stays signed in without being used.
+        /// </summary>
+        public TimeSpan                    SessionIdleTimeout  { get; init; } = TimeSpan.FromHours(12);
+
+        /// <summary>
+        /// How long a browser stays signed in at most, however much it is used.
+        /// </summary>
+        public TimeSpan                    SessionMaxAge       { get; init; } = TimeSpan.FromDays(30);
+
+        /// <summary>
+        /// The largest file that may be uploaded; null for Hermod's limit, 4 GiB.
+        /// </summary>
+        public UInt64?                     MaxUploadSize       { get; init; }
+
+        /// <summary>
+        /// How long one upload may take, all of it. Hermod's default is the
+        /// receive timeout - 30 seconds for the whole body, which no large file
+        /// makes over an ordinary line.
+        /// </summary>
+        public TimeSpan                    UploadTimeout       { get; init; } = TimeSpan.FromHours(12);
+
+        /// <summary>
+        /// What time it is - the system's, but for tests.
+        /// </summary>
+        public TimeProvider?               Clock               { get; init; }
+
     }
 
 
@@ -86,9 +113,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// The frontend is a single-page application, built by webpack and
     /// embedded into this library as manifest resources (see Mimir.csproj); it
     /// is served for every path the API does not claim. The API lives below
-    /// "/api", in an HTTPAPI of its own, which Hermod asks first.
+    /// "/api", in an HTTPAPI of its own, which Hermod asks first; signing in
+    /// is in MimirServer.Session.cs, the files in MimirServer.Files.cs.
     /// </remarks>
-    public sealed class MimirServer : IAsyncDisposable
+    public sealed partial class MimirServer : IAsyncDisposable
     {
 
         #region Data
@@ -103,7 +131,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public static readonly HTTPPath APIRoot = HTTPPath.Parse("/api");
 
-        private readonly DateTimeOffset startedAt = DateTimeOffset.UtcNow;
+        private readonly DateTimeOffset  startedAt  = DateTimeOffset.UtcNow;
+        private readonly LoginThrottle   throttle;
 
         #endregion
 
@@ -144,6 +173,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public String                Frontend      { get; }
 
         /// <summary>
+        /// The browsers signed in.
+        /// </summary>
+        public SessionStore          Sessions      { get; }
+
+        /// <summary>
         /// The version of this library.
         /// </summary>
         public static String         Version
@@ -161,6 +195,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             this.Options     = Options;
             this.HTTPServer  = HTTPServer;
             this.Frontend    = Frontend;
+            this.Sessions    = new SessionStore(Options.SessionIdleTimeout, Options.SessionMaxAge, Options.Clock);
+            this.throttle    = new LoginThrottle(Options.Clock);
 
         }
 
@@ -206,7 +242,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                          HTTPServerName:             Options.ServerName,
                                          ServerCertificateSelector:  certificate is not null
                                                                          ? (tcpServer, tcpClient) => certificate
-                                                                         : null
+                                                                         : null,
+                                         MaxHTTPBodySize:            Options.MaxUploadSize,
+                                         BodyReadTimeout:            Options.UploadTimeout
                                      ).ConfigureAwait(false);
 
             var server       = new MimirServer(Options, httpServer, content.Description);
@@ -233,6 +271,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             api.AddHandler(HTTPPath.Root + "v1/status",
                            GetStatus,
                            HTTPMethod.GET);
+
+            MapSession(api);
+            MapFiles  (api);
 
         }
 
@@ -302,18 +343,91 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
-        #region (private static) JSONResponse(Request, StatusCode, JSON)
+        #region (private static) JSONResponse(Request, StatusCode, JSON, Decorate = null)
 
-        private static HTTPResponse JSONResponse(HTTPRequest     Request,
-                                                 HTTPStatusCode  StatusCode,
-                                                 JToken          JSON)
+        private static HTTPResponse JSONResponse(HTTPRequest                    Request,
+                                                 HTTPStatusCode                 StatusCode,
+                                                 JToken                         JSON,
+                                                 Action<HTTPResponse.Builder>?  Decorate   = null)
+        {
 
-            => new HTTPResponse.Builder(Request) {
-                   HTTPStatusCode  = StatusCode,
-                   ContentType     = HTTPContentType.Application.JSON_UTF8,
-                   Content         = Encoding.UTF8.GetBytes(JSON.ToString(Formatting.None)),
-                   CacheControl    = "no-store"
-               }.WithCommonSecurityHeaders().AsImmutable;
+            var response = new HTTPResponse.Builder(Request) {
+                               HTTPStatusCode  = StatusCode,
+                               ContentType     = HTTPContentType.Application.JSON_UTF8,
+                               Content         = Encoding.UTF8.GetBytes(JSON.ToString(Formatting.None)),
+                               CacheControl    = "no-store"
+                           }.WithCommonSecurityHeaders();
+
+            Decorate?.Invoke(response);
+
+            return response.AsImmutable;
+
+        }
+
+        #endregion
+
+        #region (private static) Error(Request, StatusCode, Error, Message, Decorate = null)
+
+        /// <summary>
+        /// What went wrong, as the frontend reads it: {"error": "...", "message": "..."}.
+        /// </summary>
+        private static HTTPResponse Error(HTTPRequest                    Request,
+                                          HTTPStatusCode                 StatusCode,
+                                          String                         Error,
+                                          String                         Message,
+                                          Action<HTTPResponse.Builder>?  Decorate   = null)
+
+            => JSONResponse(Request,
+                            StatusCode,
+                            new JObject(
+                                new JProperty("error",    Error),
+                                new JProperty("message",  Message)
+                            ),
+                            Decorate);
+
+        #endregion
+
+        #region (private static) NoContent(Request, Decorate = null)
+
+        private static HTTPResponse NoContent(HTTPRequest                    Request,
+                                              Action<HTTPResponse.Builder>?  Decorate   = null)
+        {
+
+            var response = new HTTPResponse.Builder(Request) {
+                               HTTPStatusCode  = HTTPStatusCode.NoContent,
+                               CacheControl    = "no-store"
+                           }.WithCommonSecurityHeaders();
+
+            Decorate?.Invoke(response);
+
+            return response.AsImmutable;
+
+        }
+
+        #endregion
+
+        #region (private static) ReadJSON(Request)
+
+        /// <summary>
+        /// The JSON object a request carries, or null for none or anything else.
+        /// </summary>
+        private static async Task<JObject?> ReadJSON(HTTPRequest Request)
+        {
+
+            await Request.TryReadHTTPBodyStreamAsync(Request.CancellationToken).ConfigureAwait(false);
+
+            try
+            {
+                return Request.HTTPBodyAsUTF8String is String text && text.Length > 0
+                           ? JObject.Parse(text)
+                           : null;
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+
+        }
 
         #endregion
 

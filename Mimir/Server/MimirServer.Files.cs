@@ -1,0 +1,501 @@
+/*
+ * Copyright (c) 2010-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of Vanaheimr Mimir <https://www.github.com/Vanaheimr/Mimir>
+ *
+ * Licensed under the Affero GPL license, Version 3.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.gnu.org/licenses/agpl.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using Newtonsoft.Json.Linq;
+
+using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+
+#endregion
+
+namespace org.GraphDefined.Vanaheimr.Mimir
+{
+
+    /// <summary>
+    /// The files: what a login sees at a path, and what it may do there.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Every path is the virtual file system's, as the login sees it, after
+    /// the route: GET /api/v1/list/shared/photos lists /shared/photos.
+    /// </para>
+    /// <list type="table">
+    ///   <item><term>GET /api/v1/list/{path}</term><description>the entry, and for a directory what is in it</description></item>
+    ///   <item><term>GET, HEAD /api/v1/files/{path}</term><description>a file: one byte range of it with Range, a 304 with If-None-Match</description></item>
+    ///   <item><term>PUT /api/v1/files/{path}</term><description>upload, streamed to the disk; If-None-Match: * only where nothing is, If-Match only over that version</description></item>
+    ///   <item><term>DELETE /api/v1/files/{path}</term><description>a file, or a directory - with ?recursive one that is not empty</description></item>
+    ///   <item><term>POST /api/v1/folders/{path}</term><description>a new directory</description></item>
+    ///   <item><term>POST /api/v1/move</term><description>{"from", "to", "overwrite"}: rename or move, within one mount</description></item>
+    /// </list>
+    /// <para>
+    /// The path is read from the request-target as it was sent, and each
+    /// segment percent-decoded on its own: Hermod's URL parameters are decoded
+    /// as form data, which turns a '+' into a space, and an encoded '/' must
+    /// stay inside its name, where VirtualPath refuses it.
+    /// </para>
+    /// </remarks>
+    public sealed partial class MimirServer
+    {
+
+        #region (private) MapFiles(API)
+
+        private void MapFiles(HTTPAPI API)
+        {
+
+            foreach (var route in new[] { "v1/files", "v1/files/{path..}" })
+            {
+                API.AddHandler(HTTPPath.Root + route,  Protected(Download, Changes: false),  HTTPMethod.GET);
+                API.AddHandler(HTTPPath.Root + route,  Protected(Download, Changes: false),  HTTPMethod.HEAD);
+                API.AddHandler(HTTPPath.Root + route,  Protected(Upload,   Changes: true),   HTTPMethod.PUT);
+                API.AddHandler(HTTPPath.Root + route,  Protected(Delete,   Changes: true),   HTTPMethod.DELETE);
+            }
+
+            foreach (var route in new[] { "v1/list", "v1/list/{path..}" })
+                API.AddHandler(HTTPPath.Root + route,  Protected(List,     Changes: false),  HTTPMethod.GET);
+
+            API.AddHandler(HTTPPath.Root + "v1/folders/{path..}",  Protected(CreateFolder, Changes: true),  HTTPMethod.POST);
+            API.AddHandler(HTTPPath.Root + "v1/move",              Protected(Move,         Changes: true),  HTTPMethod.POST);
+
+        }
+
+        #endregion
+
+
+        #region (private) List(Request, Who)
+
+        private async Task<HTTPResponse> List(HTTPRequest    Request,
+                                              Authenticated  Who)
+        {
+
+            var path   = RequestPath(Request, "v1/list");
+            var view   = FileSystem.For(Who.Account);
+            var entry  = await view.StatAsync(path, Request.CancellationToken).ConfigureAwait(false);
+
+            var json   = new JObject(
+                             new JProperty("path",   path.ToString()),
+                             new JProperty("entry",  EntryJSON(entry))
+                         );
+
+            if (entry.IsDirectory)
+                json["entries"] = new JArray((await view.ListAsync(path, Request.CancellationToken).ConfigureAwait(false)).Select(EntryJSON));
+
+            return JSONResponse(Request, HTTPStatusCode.OK, json);
+
+        }
+
+        #endregion
+
+        #region (private) Download(Request, Who)
+
+        private async Task<HTTPResponse> Download(HTTPRequest    Request,
+                                                  Authenticated  Who)
+        {
+
+            var path   = RequestPath(Request, "v1/files");
+            var view   = FileSystem.For(Who.Account);
+            var entry  = await view.StatAsync(path, Request.CancellationToken).ConfigureAwait(false);
+
+            if (entry.IsDirectory)
+                throw new VirtualFileSystemException(VirtualFileSystemError.IsADirectory,
+                                                     $"'{path}' is a directory: GET {APIRoot}/v1/list{path} lists it.");
+
+            var etag      = entry.ETag!;
+            var modified  = FileHTTP.Seconds(entry.LastModified);
+            var length    = entry.Length;
+
+            void validators(HTTPResponse.Builder Response)
+            {
+                Response.ETag          = etag;
+                Response.LastModified  = modified;
+                Response.CacheControl  = "private, no-cache";
+                Response.AcceptRanges  = "bytes";
+            }
+
+            #region Preconditions, in the order of RFC 9110, Section 13.2.2
+
+            if (Request.IfMatch is String ifMatch)
+            {
+                if (!FileHTTP.Matches(ifMatch, etag, Weak: false))
+                    return Error(Request, HTTPStatusCode.PreconditionFailed, "PreconditionFailed", $"'{path}' is not the version If-Match names.", validators);
+            }
+            else if (FileHTTP.ParseDate(Request.IfUnmodifiedSince) is DateTimeOffset unmodifiedSince && modified > unmodifiedSince)
+                return Error(Request, HTTPStatusCode.PreconditionFailed, "PreconditionFailed", $"'{path}' changed since {unmodifiedSince:r}.", validators);
+
+            if (Request.IfNoneMatch is String ifNoneMatch)
+            {
+                if (FileHTTP.Matches(ifNoneMatch, etag, Weak: true))
+                    return NotModified(Request, validators);
+            }
+            else if (FileHTTP.ParseDate(Request.IfModifiedSince) is DateTimeOffset modifiedSince && modified <= modifiedSince)
+                return NotModified(Request, validators);
+
+            #endregion
+
+            #region One byte range, where one is asked for and If-Range lets it
+
+            var start    = 0L;
+            var count    = length;
+            var partial  = false;
+
+            if (Request.HTTPMethod == HTTPMethod.GET &&
+                Request.Range is String range &&
+                IfRangeAllows(Request.IfRange, etag, modified))
+            {
+
+                if (FileHTTP.TryParseRange(range, length, out var from, out var bytes, out var unsatisfiable))
+                {
+                    start    = from;
+                    count    = bytes;
+                    partial  = true;
+                }
+
+                else if (unsatisfiable)
+                    return Error(Request,
+                                 HTTPStatusCode.RequestedRangeNotSatisfiable,
+                                 "RangeNotSatisfiable",
+                                 $"'{path}' has {length} bytes.",
+                                 response => {
+                                     validators(response);
+                                     response.ContentRange = $"bytes */{length}";
+                                 });
+
+            }
+
+            #endregion
+
+            var (type, inline) = FileHTTP.MediaTypeOf(entry.Name);
+
+            var response = new HTTPResponse.Builder(Request) {
+                               HTTPStatusCode      = partial ? HTTPStatusCode.PartialContent : HTTPStatusCode.OK,
+                               ContentType         = type,
+                               ContentLength       = (UInt64) count,
+                               ContentDisposition  = inline && !Flag(Request, "download")
+                                                         ? HTTPContentDisposition.Inline    (entry.Name)
+                                                         : HTTPContentDisposition.Attachment(entry.Name)
+                           };
+
+            validators(response);
+
+            if (partial)
+                response.ContentRange = $"bytes {start}-{start + count - 1}/{length}";
+
+            // Somebody's file on this server's origin: shown, if at all, in a
+            // sandbox without scripts, and never sniffed into something else.
+            response.Set("Content-Security-Policy",       "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'");
+            response.Set("X-Content-Type-Options",        "nosniff");
+            response.Set("Referrer-Policy",               "no-referrer");
+            response.Set("Cross-Origin-Resource-Policy",  "same-origin");
+
+            if (Request.HTTPMethod == HTTPMethod.GET && count > 0)
+                response.ContentStream = await SliceStream.Open(await view.OpenReadAsync(path, Request.CancellationToken).ConfigureAwait(false),
+                                                                start,
+                                                                count,
+                                                                Request.CancellationToken).ConfigureAwait(false);
+
+            return response.AsImmutable;
+
+        }
+
+        #endregion
+
+        #region (private) Upload(Request, Who)
+
+        /// <summary>
+        /// A file, from the request's content, streamed to the disk as it
+        /// arrives - into a file of its own beside it, which replaces the old
+        /// one only once it is complete.
+        /// </summary>
+        private async Task<HTTPResponse> Upload(HTTPRequest    Request,
+                                                Authenticated  Who)
+        {
+
+            var path       = RequestPath(Request, "v1/files");
+            var view       = FileSystem.For(Who.Account);
+            var existing   = await TryStat(view, path, Request.CancellationToken).ConfigureAwait(false);
+            var overwrite  = true;
+
+            if (Request.IfNoneMatch is String ifNoneMatch)
+            {
+
+                if (ifNoneMatch.Trim() == "*")
+                {
+
+                    if (existing is not null)
+                        return Error(Request, HTTPStatusCode.PreconditionFailed, "AlreadyExists", $"'{path}' exists already.");
+
+                    overwrite = false;
+
+                }
+
+                else if (existing?.ETag is String current && FileHTTP.Matches(ifNoneMatch, current, Weak: true))
+                    return Error(Request, HTTPStatusCode.PreconditionFailed, "PreconditionFailed", $"'{path}' is the version If-None-Match names.");
+
+            }
+
+            if (Request.IfMatch is String ifMatch &&
+                (existing?.ETag is not String version || !FileHTTP.Matches(ifMatch, version, Weak: false)))
+                return Error(Request, HTTPStatusCode.PreconditionFailed, "PreconditionFailed", $"'{path}' is not the version If-Match names.");
+
+            FileEntry written;
+
+            try
+            {
+                written = await view.WriteAsync(path,
+                                                Request.HTTPBodyStream ?? Stream.Null,
+                                                overwrite,
+                                                Request.CancellationToken).ConfigureAwait(false);
+            }
+            catch (VirtualFileSystemException e) when (e.Error == VirtualFileSystemError.AlreadyExists && !overwrite)
+            {
+                return Error(Request, HTTPStatusCode.PreconditionFailed, "AlreadyExists", $"'{path}' exists already.");
+            }
+
+            Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' {(existing is null ? "uploaded" : "replaced")} {path} ({written.Length} bytes).");
+
+            return JSONResponse(Request,
+                                existing is null ? HTTPStatusCode.Created : HTTPStatusCode.OK,
+                                EntryJSON(written),
+                                response => response.ETag = written.ETag);
+
+        }
+
+        #endregion
+
+        #region (private) Delete(Request, Who)
+
+        private async Task<HTTPResponse> Delete(HTTPRequest    Request,
+                                                Authenticated  Who)
+        {
+
+            var path       = RequestPath(Request, "v1/files");
+            var recursive  = Flag(Request, "recursive");
+
+            await FileSystem.For(Who.Account).DeleteAsync(path, recursive, Request.CancellationToken).ConfigureAwait(false);
+
+            Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' removed {path}{(recursive ? " and everything in it" : "")}.");
+
+            return NoContent(Request);
+
+        }
+
+        #endregion
+
+        #region (private) CreateFolder(Request, Who)
+
+        private async Task<HTTPResponse> CreateFolder(HTTPRequest    Request,
+                                                      Authenticated  Who)
+        {
+
+            var path   = RequestPath(Request, "v1/folders");
+            var entry  = await FileSystem.For(Who.Account).CreateDirectoryAsync(path, Request.CancellationToken).ConfigureAwait(false);
+
+            Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' made the directory {path}.");
+
+            return JSONResponse(Request, HTTPStatusCode.Created, EntryJSON(entry));
+
+        }
+
+        #endregion
+
+        #region (private) Move(Request, Who)
+
+        private async Task<HTTPResponse> Move(HTTPRequest    Request,
+                                              Authenticated  Who)
+        {
+
+            var json       = await ReadJSON(Request).ConfigureAwait(false);
+            var fromText   = (json?["from"]      as JValue)?.Value as String;
+            var toText     = (json?["to"]        as JValue)?.Value as String;
+            var overwrite  = (json?["overwrite"] as JValue)?.Value is true;
+
+            if (fromText is null || toText is null)
+                return Error(Request, HTTPStatusCode.BadRequest, "BadRequest", "Move with {\"from\": \"/...\", \"to\": \"/...\", \"overwrite\": false}.");
+
+            var from   = VirtualPath.Parse(fromText);
+            var to     = VirtualPath.Parse(toText);
+            var entry  = await FileSystem.For(Who.Account).MoveAsync(from, to, overwrite, Request.CancellationToken).ConfigureAwait(false);
+
+            Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' moved {from} to {to}.");
+
+            return JSONResponse(Request, HTTPStatusCode.OK, EntryJSON(entry));
+
+        }
+
+        #endregion
+
+
+        #region (private static) RequestPath(Request, Route)
+
+        /// <summary>
+        /// The virtual path after the route in the request-target, each segment
+        /// percent-decoded on its own and checked as a name.
+        /// </summary>
+        private static VirtualPath RequestPath(HTTPRequest  Request,
+                                               String       Route)
+        {
+
+            var target  = Request.OriginFormTarget;
+            var end     = target.IndexOfAny([ '?', '#' ]);
+
+            if (end >= 0)
+                target = target[..end];
+
+            var prefix  = $"{APIRoot}/{Route}";
+
+            if (!target.StartsWith(prefix, StringComparison.Ordinal) ||
+                (target.Length > prefix.Length && target[prefix.Length] != '/'))
+                throw new VirtualFileSystemException(VirtualFileSystemError.InvalidPath, $"'{target}' is not below {prefix}.");
+
+            var path = VirtualPath.Root;
+
+            foreach (var segment in target[prefix.Length..].Split('/', StringSplitOptions.RemoveEmptyEntries))
+                path = path.Combine(Uri.UnescapeDataString(segment));
+
+            return path;
+
+        }
+
+        #endregion
+
+        #region (private static) Flag(Request, Name)
+
+        /// <summary>
+        /// Whether the query names the flag: "?recursive", "?recursive=true" or
+        /// "?recursive=1".
+        /// </summary>
+        private static Boolean Flag(HTTPRequest  Request,
+                                    String       Name)
+        {
+
+            var target  = Request.OriginFormTarget;
+            var start   = target.IndexOf('?');
+
+            if (start < 0)
+                return false;
+
+            foreach (var pair in target[(start + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+
+                var equals  = pair.IndexOf('=');
+                var key     = Uri.UnescapeDataString(equals < 0 ? pair : pair[..equals]);
+                var value   = equals < 0 ? "true" : Uri.UnescapeDataString(pair[(equals + 1)..]).ToLowerInvariant();
+
+                if (key == Name)
+                    return value is "" or "true" or "1" or "yes";
+
+            }
+
+            return false;
+
+        }
+
+        #endregion
+
+        #region (private static) IfRangeAllows(IfRange, ETag, Modified)
+
+        /// <summary>
+        /// Whether If-Range lets the range through: only on the current entity
+        /// tag, compared strongly, or the exact date (Section 13.1.5).
+        /// </summary>
+        private static Boolean IfRangeAllows(String?         IfRange,
+                                             String          ETag,
+                                             DateTimeOffset  Modified)
+        {
+
+            if (IfRange is null)
+                return true;
+
+            var text = IfRange.Trim();
+
+            if (text.StartsWith('"') || text.StartsWith("W/", StringComparison.Ordinal))
+                return text == ETag;
+
+            return FileHTTP.ParseDate(text) == Modified;
+
+        }
+
+        #endregion
+
+        #region (private static) TryStat(View, Path, CancellationToken)
+
+        private static async Task<FileEntry?> TryStat(FileSystemView     View,
+                                                      VirtualPath        Path,
+                                                      CancellationToken  CancellationToken)
+        {
+            try
+            {
+                return await View.StatAsync(Path, CancellationToken).ConfigureAwait(false);
+            }
+            catch (VirtualFileSystemException e) when (e.Error == VirtualFileSystemError.NotFound)
+            {
+                return null;
+            }
+        }
+
+        #endregion
+
+        #region (private static) NotModified(Request, Validators)
+
+        private static HTTPResponse NotModified(HTTPRequest                   Request,
+                                                Action<HTTPResponse.Builder>  Validators)
+        {
+
+            var response = new HTTPResponse.Builder(Request) {
+                               HTTPStatusCode = HTTPStatusCode.NotModified
+                           };
+
+            Validators(response);
+
+            return response.AsImmutable;
+
+        }
+
+        #endregion
+
+        #region (static) EntryJSON(Entry)
+
+        /// <summary>
+        /// An entry as the API shows it.
+        /// </summary>
+        public static JObject EntryJSON(FileEntry Entry)
+        {
+
+            var json = new JObject(
+                           new JProperty("name",       Entry.Name),
+                           new JProperty("path",       Entry.Path.ToString()),
+                           new JProperty("type",       Entry.Kind.ToString().ToLowerInvariant()),
+                           new JProperty("modified",   Entry.LastModified.ToString("o")),
+                           new JProperty("canWrite",   Entry.CanWrite),
+                           new JProperty("canRemove",  Entry.CanRemove)
+                       );
+
+            if (!Entry.IsDirectory)
+            {
+                json["size"]  = Entry.Length;
+                json["etag"]  = Entry.ETag;
+            }
+
+            return json;
+
+        }
+
+        #endregion
+
+    }
+
+}
