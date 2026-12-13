@@ -311,7 +311,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var web = HTTPServer.AddHTTPAPI();
 
-            web.MapSinglePageApplication(
+            var spa = web.MapSinglePageApplication(
                 Content,
                 new SinglePageAppOptions {
 
@@ -338,6 +338,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 }
             );
+
+            // The file browser shows the folder /photos/2026.jpg at
+            // /files/photos/2026.jpg - a URL Hermod would take for a picture
+            // of the bundle, and answer with 404 on a reload. Below /files
+            // every URL is a page: the handler sees no "path" parameter here,
+            // and so hands out the stub.
+            foreach (var method in new[] { HTTPMethod.GET, HTTPMethod.HEAD })
+            {
+                web.AddHandler(HTTPPath.Root + "files",            spa.HandleAsync, HTTPMethod: method);
+                web.AddHandler(HTTPPath.Root + "files/{folder..}", spa.HandleAsync, HTTPMethod: method);
+            }
 
         }
 

@@ -106,6 +106,31 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         }
 
+        [TestCase("/files")]
+        [TestCase("/files/home")]
+        [TestCase("/files/photos/2026.jpg")]
+        [TestCase("/files/backup/site.html")]
+        [TestCase("/files/a%20b/v1.0.js")]
+        public async Task FoldersOfTheBrowser_ArePages_WhateverTheyEndIn(String URL)
+        {
+
+            using var response = await client.GetAsync(URL);
+
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+            Assert.That(await response.Content.ReadAsStringAsync(), Does.Contain("<div id=\"app\">"));
+
+        }
+
+        [Test]
+        public async Task AMissingFileOfTheBundle_IsStillA404()
+        {
+
+            using var response = await client.GetAsync("/assets/app.0123456789abcdef.js");
+
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.NotFound));
+
+        }
+
         [Test]
         public async Task TheBundle_IsServed()
         {

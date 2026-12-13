@@ -1,5 +1,5 @@
-import { config } from '../config';
-import { encodePath } from './paths';
+import { config } from '../config.ts';
+import { encodePath } from './paths.ts';
 
 /** What GET /api/v1/status answers: who the server is, asked before anybody signed in. */
 export interface ServerStatus {
@@ -96,6 +96,75 @@ async function request<T>(method: string, path: string, body?: BodyInit | null, 
 
 }
 
+/** How an upload goes: what is sent so far, of how much. */
+export type UploadProgress = (sent: number, total: number) => void;
+
+export interface UploadOptions {
+    /** Over a file that is there already; without it, such an upload fails with AlreadyExists. */
+    overwrite?:   boolean;
+    onProgress?:  UploadProgress;
+    signal?:      AbortSignal;
+}
+
+/**
+ * PUT with XMLHttpRequest rather than fetch: only XMLHttpRequest says how
+ * far an upload has got, and an upload of gigabytes without that is a
+ * spinner nobody trusts.
+ */
+function put(path: string, content: Blob, options: UploadOptions): Promise<Entry> {
+
+    return new Promise<Entry>((resolve, reject) => {
+
+        const xhr = new XMLHttpRequest();
+
+        xhr.open('PUT', config.apiBase + path);
+        xhr.setRequestHeader('Accept', 'application/json');
+
+        if (!options.overwrite)
+            xhr.setRequestHeader('If-None-Match', '*');
+
+        xhr.upload.onprogress = event => options.onProgress?.(event.loaded, event.lengthComputable ? event.total : content.size);
+
+        xhr.onload = () => {
+
+            let body: Record<string, unknown> = {};
+
+            try {
+                body = JSON.parse(xhr.responseText) as Record<string, unknown>;
+            }
+            catch {
+                // Not the server's JSON.
+            }
+
+            if (xhr.status >= 200 && xhr.status < 300)
+                resolve(body as unknown as Entry);
+
+            else if (xhr.status === 412)
+                reject(new ApiError(412, 'AlreadyExists', 'There is a file of this name already.'));
+
+            else
+                reject(new ApiError(xhr.status,
+                                    typeof body['error']   === 'string' ? body['error']   : String(xhr.status),
+                                    typeof body['message'] === 'string' ? body['message'] : `${xhr.status} ${xhr.statusText}`));
+
+        };
+
+        xhr.onerror  = () => reject(new ApiError(0, 'NetworkError', 'The connection to the server broke off.'));
+        xhr.onabort  = () => reject(new DOMException('The upload was cancelled.', 'AbortError'));
+
+        if (options.signal?.aborted) {
+            reject(new DOMException('The upload was cancelled.', 'AbortError'));
+            return;
+        }
+
+        options.signal?.addEventListener('abort', () => xhr.abort(), { once: true });
+
+        xhr.send(content);
+
+    });
+
+}
+
 function json(value: unknown): [string, Record<string, string>] {
     return [JSON.stringify(value), { 'Content-Type': 'application/json' }];
 }
@@ -122,8 +191,31 @@ export const api = {
                        config.apiBase + '/files' + encodePath(path) + (download ? '?download' : ''),
 
     /** A file uploaded; over one that is there only with overwrite. */
-    upload:        (path: string, content: Blob, overwrite = false): Promise<Entry> =>
-                       request('PUT', '/files' + encodePath(path), content, overwrite ? {} : { 'If-None-Match': '*' }),
+    upload:        (path: string, content: Blob, options: UploadOptions = {}): Promise<Entry> =>
+                       put('/files' + encodePath(path), content, options),
+
+    /**
+     * Whether there is a file at the path. Asked before an upload that must
+     * not replace one: the server answers such a PUT before it has read the
+     * body, and a browser that is still sending then sees a broken
+     * connection rather than the answer.
+     */
+    exists:        async (path: string): Promise<boolean> => {
+                       const response = await fetch(config.apiBase + '/files' + encodePath(path), { method: 'HEAD', credentials: 'same-origin' });
+                       if (response.status === 404)
+                           return false;
+                       if (response.ok || response.status === 409)
+                           return true;
+                       throw new ApiError(response.status, String(response.status), `${response.status} ${response.statusText}`);
+                   },
+
+    /** The content of a file as text - for a preview, so only for small ones. */
+    text:          async (path: string): Promise<string> => {
+                       const response = await fetch(config.apiBase + '/files' + encodePath(path), { credentials: 'same-origin' });
+                       if (!response.ok)
+                           throw new ApiError(response.status, String(response.status), `${response.status} ${response.statusText}`);
+                       return await response.text();
+                   },
 
     createFolder:  (path: string): Promise<Entry> =>
                        request('POST', '/folders' + encodePath(path)),

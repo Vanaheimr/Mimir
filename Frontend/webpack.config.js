@@ -44,7 +44,9 @@ module.exports = (env, argv) => {
         },
 
         resolve: {
-            extensions: ['.ts', '.js']
+            extensions:      ['.ts', '.js'],
+            // tsc rewrites "./paths.ts" to "./paths.js" (see tsconfig.json).
+            extensionAlias:  { '.js': ['.ts', '.js'] }
         },
 
         module: {

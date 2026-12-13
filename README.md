@@ -9,11 +9,11 @@ The program that runs it, with its switches, banner and command line, is
 [MimirCLI](https://github.com/Vanaheimr/MimirCLI), which carries this
 repository as a submodule beside Hermod and Styx.
 
-> **Status: early.** The virtual file system, logins, mounts and the HTTP API
+> **Status: early.** The virtual file system, logins, mounts, the HTTP API
 > — signing in, listing, downloading with ranges, streamed uploads, folders,
-> removing and moving — are there and tested. The file browser in the
-> frontend, share links, WebDAV, SFTP/FISH and sync are the next phases.
-> Clients for Windows, macOS and Linux are planned as sister projects.
+> removing and moving — and a file browser on it are there and tested. Share
+> links, WebDAV, SFTP/FISH and sync are the next phases. Clients for Windows,
+> macOS and Linux are planned as sister projects.
 
 ## What is where
 
@@ -24,7 +24,7 @@ repository as a submodule beside Hermod and Styx.
 | `Mimir/Accounts/` | the logins in `users.json`, passwords as PBKDF2 PHC strings via Hermod's `SecurePassword` |
 | `Mimir/Mounts/` | the mounts in `mounts.json`, with grants for a login, `@group` or `*`, read or read-write |
 | `Mimir/Server/` | `MimirServer`: Hermod's HTTP server, the API under `/api` (sessions in `MimirServer.Session.cs`, files in `MimirServer.Files.cs`), and the frontend as a single-page application with a strict CSP; `SessionStore`, `LoginThrottle`, and `FileHTTP` for ranges and preconditions |
-| `Frontend/` | the web frontend: TypeScript, SCSS, webpack — no framework. Built by `Mimir.csproj` and embedded into the assembly |
+| `Frontend/` | the web frontend: TypeScript, SCSS, webpack — no framework. Built by `Mimir.csproj` and embedded into the assembly. See below |
 | `MimirTests/` | NUnit tests of all of the above |
 
 ## The rules of the virtual file system
@@ -75,6 +75,31 @@ is a download.
 Sessions live in memory: a restart signs everybody out. They end after 12
 hours unused and after 30 days at the latest, and at once when their login is
 removed or gets a new password.
+
+## The file browser
+
+The frontend is a file browser on the API above, at `/files/<path>`: one URL
+per folder, so that the back button, bookmarks and new tabs work, and the
+server answers every URL below `/files` with the application, whatever its
+last name ends in.
+
+- Signing in sends back to the page that asked for it — never to another
+  site, whatever `?next=` says.
+- Folders first, names in natural order ("file 2" before "file 10"); sort by
+  name, size or time, kept in the browser.
+- Uploads by button or by dropping files, one after the other, with
+  progress, in a panel that stays while you go to other folders. A file of
+  the same name is replaced only when you say so. Dropped folders are left
+  out for now.
+- Pictures, video, sound and short texts open in a preview, with the arrow
+  keys for the next and the previous; everything else is a download.
+- New folder, rename, delete — with the server's rules for names checked
+  before the request, and buttons only where the login may change things.
+- A session that ends — signed out elsewhere, a new password, `sessions end`
+  at the prompt — leads to signing in, and back.
+
+`src/browser/logic.ts` and `src/navigation.ts` are pure and checked by
+`npm test`; so are `src/api/paths.ts` and `src/format.ts`.
 
 ## Build and test
 

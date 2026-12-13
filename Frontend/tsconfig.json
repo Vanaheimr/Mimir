@@ -11,6 +11,10 @@
     "useUnknownInCatchVariables": true,
 
     "isolatedModules": true,
+
+    // Relative imports may name the .ts file itself, which is what Node needs
+    // to run the pure modules under tests/ without a bundler.
+    "rewriteRelativeImportExtensions": true,
     "skipLibCheck": true,
     "sourceMap": true,
     "newLine": "lf"

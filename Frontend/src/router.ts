@@ -32,7 +32,7 @@ export interface Page {
 export type Guard = (url: URL) => string | null;
 
 export interface Route {
-    /** "/", "/devices", "/devices/:id" */
+    /** "/", "/devices", "/devices/:id", "/files/*" - a last "*" takes the rest, slashes included */
     path:    string;
     page:    Page;
     guard?:  Guard;
@@ -139,7 +139,14 @@ export class Router {
             const params: Params = {};
 
             route.keys.forEach((key, index) => {
-                params[key] = decodeURIComponent(found[index + 1] ?? '');
+                // "%E0" is no UTF-8: such a URL keeps its parameter as it is
+                // rather than taking the page down.
+                try {
+                    params[key] = decodeURIComponent(found[index + 1] ?? '');
+                }
+                catch {
+                    params[key] = found[index + 1] ?? '';
+                }
             });
 
             return { page: route.page, params, guard: route.guard };
@@ -246,6 +253,11 @@ function compile(route: Route): CompiledRoute {
                             if (segment.startsWith(':')) {
                                 keys.push(segment.slice(1));
                                 return '([^/]+)';
+                            }
+
+                            if (segment === '*') {
+                                keys.push('rest');
+                                return '(.+)';
                             }
 
                             return segment.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
