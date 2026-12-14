@@ -31,8 +31,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 {
 
     /// <summary>
-    /// Signing in: a session cookie for the browser, HTTP Basic for every
-    /// other client - and what both have to get past.
+    /// Signing in: a session cookie for the browser, HTTP Basic or an SSH key
+    /// for every other client - and what all of them have to get past.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -44,7 +44,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// <para>
     /// Clients that are no browser - curl, a sync client, later the WebDAV
     /// mounts of the operating systems - send their login with every request,
-    /// as HTTP Basic. Only they are challenged for it: a browser that receives
+    /// as HTTP Basic - or a time-based one-time password of the login's TOTP
+    /// secret, as "Authorization: TOTP" (Hermod's scheme), made anew for every
+    /// request - or sign in once with an SSH key the login has, and send the
+    /// session's token as a Bearer token: see MimirServer.KeySignIn.cs.
+    /// Only they are challenged for Basic: a browser that receives
     /// a Basic challenge asks with a dialog of its own, and then sends what was
     /// typed there to this server from every page that links to it. A browser
     /// is challenged for a scheme of Mimir's own, MimirSession, for which no
@@ -68,7 +72,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// Who a request is from: the login, and the session where it came with one.
         /// </summary>
         private sealed record Authenticated(Account   Account,
-                                            Session?  Session);
+                                            Session?  Session,
+                                            String    Via      = "basic");
 
         /// <summary>
         /// Basic credentials checked lately: PBKDF2 at 600 000 iterations is a
@@ -104,6 +109,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             API.AddHandler(HTTPPath.Root + "v1/session",  SignIn,                                    HTTPMethod.POST);
             API.AddHandler(HTTPPath.Root + "v1/session",  Protected(GetSession, Changes: false),     HTTPMethod.GET);
             API.AddHandler(HTTPPath.Root + "v1/session",  SignOut,                                   HTTPMethod.DELETE);
+
+            API.AddHandler(HTTPPath.Root + "v1/session/challenge",  Challenge,                       HTTPMethod.POST);
+            API.AddHandler(HTTPPath.Root + "v1/session/key",        SignInWithKey,                   HTTPMethod.POST);
 
         }
 
@@ -162,7 +170,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             return JSONResponse(Request,
                                 HTTPStatusCode.OK,
-                                await SessionJSON(Who.Account, Who.Session, Request.CancellationToken).ConfigureAwait(false));
+                                await SessionJSON(Who.Account, Who.Session, Request.CancellationToken, Who.Via).ConfigureAwait(false));
 
         }
 
@@ -228,8 +236,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #region (private) Authenticate(Request, out Who)
 
         /// <summary>
-        /// Who sent the request: by its session cookie, or by HTTP Basic. Null
-        /// with Who set, or the answer to send instead.
+        /// Who sent the request: by its session cookie, a session's token as
+        /// a Bearer token, or HTTP Basic. Null with Who set, or the answer to
+        /// send instead.
         /// </summary>
         private HTTPResponse? Authenticate(HTTPRequest         Request,
                                            out Authenticated?  Who)
@@ -242,6 +251,50 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             {
                 Who = new Authenticated(sessionAccount, session);
                 return null;
+            }
+
+            if (Request.Authorization is HTTPBearerAuthentication bearer)
+            {
+
+                if (Sessions.Find(bearer.Token, FileSystem.Accounts) is not (Session bearerSession, Account bearerAccount))
+                    return Unauthorized(Request, "The session ended: sign in again.");
+
+                if (KeyStillCounts(Request, bearerSession) is String ended)
+                {
+                    Sessions.Remove(bearer.Token);
+                    Options.Logger.Log(LogLevel.Info, $"Ended the session of '{bearerSession.Login}': {ended}.");
+                    return Unauthorized(Request, $"The session ended: {ended}.");
+                }
+
+                Who = new Authenticated(bearerAccount, bearerSession);
+                return null;
+
+            }
+
+            if (Request.Authorization is HTTPTOTPAuthentication totp)
+            {
+
+                var address = RemoteAddress(Request);
+
+                if (throttle.IsBlocked(address, out var retryAfter))
+                    return TooManyAttempts(Request, retryAfter);
+
+                if (FileSystem.Accounts.Find(totp.Login) is not Account totpAccount ||
+                    TotpForSignIn?.Verify(totp.Login, totp.TOTP) != true)
+                {
+
+                    throttle.Failed(address);
+                    Options.Logger.Log(LogLevel.Warning, $"A one-time password as '{Printable(totp.Login)}' from {address} failed: wrong login or one-time password.");
+
+                    return Unauthorized(Request, "Wrong login or one-time password.");
+
+                }
+
+                throttle.Succeeded(address);
+
+                Who = new Authenticated(totpAccount, null, "totp");
+                return null;
+
             }
 
             if (Request.Authorization is HTTPBasicAuthentication basic)
@@ -399,13 +452,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         private async Task<JObject> SessionJSON(Account            Account,
                                                 Session?           Session,
-                                                CancellationToken  CancellationToken)
+                                                CancellationToken  CancellationToken,
+                                                String             Via                = "basic")
         {
 
             var json = new JObject(
                            new JProperty("login",   Account.Login),
                            new JProperty("groups",  new JArray(Account.Groups)),
-                           new JProperty("via",     Session is null ? "basic" : "session")
+                           new JProperty("via",     Session is null           ? Via
+                                                  : Session.KeyBlob is null ? "session"
+                                                  :                           "key")
                        );
 
             if (Session is not null)

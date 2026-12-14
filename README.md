@@ -63,7 +63,8 @@ file system as the login sees it, each segment percent-encoded on its own.
 |---------|--------------|
 | `GET status` | who the server is — the only request without a login |
 | `POST session` `{"login", "password"}` | signs a browser in: a session cookie, HttpOnly, SameSite=Strict, `__Host-` and Secure over TLS |
-| `GET session` / `DELETE session` | who is signed in, with its `"quota"` / signing out |
+| `GET session` / `DELETE session` | who is signed in, with its `"quota"` and `"via"` (`session`, `basic`, `key`, `totp`) / signing out |
+| `POST session/challenge`, `POST session/key` | signing in with an SSH key the login has — see [Signing in without a password](#signing-in-without-a-password) |
 | `GET list/{path}` | the entry, and for a directory what is in it; `?hashes` with the SHA-256 of every file |
 | `GET`, `HEAD files/{path}` | a file: one byte range with `Range`, `304` with `If-None-Match` or `If-Modified-Since`, `412` with `If-Match`; `?download` to save rather than show |
 | `PUT files/{path}` | upload, streamed to the disk and put in place once complete; `If-None-Match: *` only where nothing is, `If-Match` only over that version, `If-Unmodified-Since` only over a file not changed since — `412` otherwise; `Repr-Digest` is checked; `Mimir-Modified: 2026-12-14T08:00:00.1234567Z` gives it that time of change |
@@ -105,6 +106,35 @@ is a download.
 Sessions live in memory: a restart signs everybody out. They end after 12
 hours unused and after 30 days at the latest, and at once when their login is
 removed or gets a new password.
+
+### Signing in without a password
+
+A client that is no browser can sign in two other ways, so that it keeps no
+password:
+
+- **With an SSH key the login has** — the same keys as for SFTP.
+  `POST session/challenge` gives `{"challenge", "namespace", "expires"}`:
+  32 random bytes, good for one sign-in within two minutes. The client signs
+  them as OpenSSH's SSHSIG does (`ssh-keygen -Y sign -n mimir-sign-in@graphdefined.com`),
+  the message being the login, a line feed and the challenge, and sends
+  `POST session/key` `{"login", "challenge", "publicKey": "ssh-ed25519 AAAA...", "signature": "<SSH signature blob, base64>"}`.
+  The answer is the session as `GET session` has it, with its `"token"` —
+  sent from then on as `Authorization: Bearer <token>`, no cookie. A key
+  counts as it does over SSH: an expired line, or one whose `from=` the
+  address is not in, lets nobody in, nor does one bound to a `command=`. The
+  session ends with the key: once the login does not have it any more, the
+  token is refused. RSA keys sign with SHA-2, never SHA-1.
+- **With time-based one-time passwords** of a secret the login has
+  (`TotpSecrets`, one JSON file per login, readable by the server's user
+  alone): Hermod's TOTP — 12 Base62 characters, HMAC-SHA256, made anew every
+  30 seconds — as `Authorization: TOTP login="<base64>", totp="<base64>"` on
+  every request. A token is good a slot before and after its own, for a
+  minute and a half at most. Wrong ones count against the address as wrong
+  passwords do. The same secret signs in over SSH (see below).
+
+Both are replicated like the logins: the keys and the secrets go to every
+server that keeps alike with this one, so a client that goes to another
+server signs in there as well.
 
 ## Sync
 
@@ -291,8 +321,16 @@ recognised by their SHA-256 — nothing is loaded again. A change a server
 took and was gone with before it handed it on — the client knows, for the
 servers' feed has not shown it back yet — is sent once more to the next one.
 
+`ServerPool` signs in with the login's password (HTTP Basic), with an SSH
+key — a `SyncKey`, which signs as the program has it sign: a key file, an
+agent; the library itself has no SSH — signing in to each server when it
+first talks to it and again where a server dropped the session, or with
+one-time passwords, made by a function of the program for every request.
+
 ```csharp
 using var servers = new ServerPool([ new SyncServer(new Uri("https://files.example.org/")) ], login, password);
+// or: new ServerPool(servers, login, key)          - a SyncKey
+// or: new ServerPool(servers, login, () => totp)   - the one-time password for now
 await using var folder = new SyncFolder(new MimirApi(servers), @"C:\Users\alice\Mimir", "/home");
 folder.Logged += (level, message) => Console.WriteLine($"{level}: {message}");
 await folder.RunAsync(cancellationToken);   // or SyncAsync() for one pass
@@ -391,10 +429,16 @@ sessions.
 `MimirSshServer.Start(new MimirSshServerOptions { FileSystem, Keys, HostKey, ... })`
 starts Hermod's SSH server for the logins of the file system:
 
-- **Public keys only**, each login's in a file of its own in `SshKeys`'
+- **Public keys**, each login's in a file of its own in `SshKeys`'
   directory, as OpenSSH's authorized_keys has them — options such as
   `from=`, `restrict` or `expiry-time` included. A key file lets nobody in on
   its own: the login has to exist as well.
+- **One-time passwords**, where `Totp` is given and the login has a secret
+  there: asked for with `keyboard-interactive` (OpenSSH's `ssh` types them,
+  or takes them from `hermod-ssh-totp` as its `SSH_ASKPASS`), or sent bound
+  to the connection with Hermod's method `totp@open.charging.cloud`, which
+  makes a token useless in any other connection. Taking the secret away ends
+  what signed in with it, as for a key. Passwords are taken over SSH never.
 - **SFTP** for every login with a key — see below. `Sftp = false` leaves it
   out; then only the logins of `ShellGroup` may sign in at all.
 - **A shell channel** goes to the `ShellHandler` — in MimirCLI, its command

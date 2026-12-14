@@ -151,6 +151,20 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         private readonly VirtualFileSystem              fileSystem;
         private readonly SshKeys                        sshKeys;
+
+        /// <summary>
+        /// The SSH keys of the logins, which this replicates.
+        /// </summary>
+        public SshKeys Keys
+            => sshKeys;
+
+        private readonly TotpSecrets                    totp;
+
+        /// <summary>
+        /// The one-time password secrets of the logins, which this replicates.
+        /// </summary>
+        public TotpSecrets Totp
+            => totp;
         private readonly Shares                         shares;
         private readonly ILogger                        logger;
         private readonly TimeProvider                   clock;
@@ -168,6 +182,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private readonly Action<JournalEntry>           onRecorded;
         private readonly Action<String>                 onAccount;
         private readonly Action<String>                 onSshKeys;
+        private readonly Action<String>                 onTotp;
         private readonly Action<String>                 onShare;
         private readonly Action                         onMounts;
         private readonly Action<String>                 onPeer;
@@ -234,11 +249,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                           ReplicationLog     Log,
                           Peers              Peers,
                           ILogger?           Logger  = null,
-                          TimeProvider?      Clock   = null)
+                          TimeProvider?      Clock   = null,
+                          TotpSecrets?       Totp    = null)
         {
 
             this.fileSystem  = FileSystem;
             this.sshKeys     = SshKeys;
+            this.totp        = Totp ?? new TotpSecrets(null);
             this.shares      = Shares;
             this.Log         = Log;
             this.Peers       = Peers;
@@ -255,6 +272,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             onAccount   = login => Enqueue(DocumentPath("accounts", login));
             onSshKeys   = login => Enqueue(DocumentPath("ssh",      login));
+            onTotp      = login => Enqueue(DocumentPath("totp",     login));
             onShare     = id    => Enqueue(DocumentPath("shares",   id));
 
             // A new mount may be one a peer has had all along: everything of
@@ -274,6 +292,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             fileSystem.Accounts.Changed  += onAccount;
             fileSystem.Mounts.Changed    += onMounts;
             sshKeys.Changed              += onSshKeys;
+            totp.Changed                 += onTotp;
             shares.Changed               += onShare;
             Peers.Changed                += onPeer;
 
@@ -653,6 +672,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             {
                 if (DocumentPath("accounts", account.Login) is VirtualPath a) paths.Add(a);
                 if (DocumentPath("ssh",      account.Login) is VirtualPath s) paths.Add(s);
+                if (DocumentPath("totp",     account.Login) is VirtualPath t) paths.Add(t);
             }
 
             foreach (var share in shares.All)
@@ -907,6 +927,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    ? kind switch {
                          "accounts"  => fileSystem.Accounts.DocumentOf(name),
                          "ssh"       => sshKeys.DocumentOf(name),
+                         "totp"      => totp.DocumentOf(name),
                          "shares"    => shares.DocumentOf(name),
                          _           => null
                      }
@@ -914,7 +935,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         private static Boolean IsDocument(VirtualPath Path)
 
-            => Path.Segments is [ "accounts" or "ssh" or "shares", var name ] &&
+            => Path.Segments is [ "accounts" or "ssh" or "totp" or "shares", var name ] &&
                (Path.Segments[0] == "shares"
                     ? name.Length == Shares.IdLength && name.All(Char.IsAsciiHexDigitLower)
                     : Accounts.IsName(name, out _));
@@ -929,6 +950,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             {
                 case "accounts":  fileSystem.Accounts.PutDocument(name, Document); break;
                 case "ssh":       sshKeys.PutDocument(name, Document);             break;
+                case "totp":      totp.PutDocument(name, Document);                break;
                 case "shares":    shares.PutDocument(name, Document);              break;
             }
 
@@ -1870,6 +1892,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             fileSystem.Accounts.Changed  -= onAccount;
             fileSystem.Mounts.Changed    -= onMounts;
             sshKeys.Changed              -= onSshKeys;
+            totp.Changed                 -= onTotp;
             shares.Changed               -= onShare;
             Peers.Changed                -= onPeer;
 

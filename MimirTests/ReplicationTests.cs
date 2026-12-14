@@ -93,7 +93,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
                 var shares     = new Shares(null);
                 var log        = new ReplicationLog(Path.Combine(root, "replication"));
                 var peers      = new Peers(null);
-                var replicator = new Replicator(fileSystem, sshKeys, shares, log, peers) {
+                var replicator = new Replicator(fileSystem, sshKeys, shares, log, peers, Totp: new TotpSecrets(Path.Combine(root, "totp"))) {
                                      PollWait  = TimeSpan.FromSeconds(5),
                                      RetryMin  = TimeSpan.FromMilliseconds(200)
                                  };

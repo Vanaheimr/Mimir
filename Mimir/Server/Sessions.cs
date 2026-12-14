@@ -66,6 +66,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         internal String        PasswordStamp    { get; }
 
+        /// <summary>
+        /// The SSH public key the session was signed in with, as its wire blob;
+        /// null for a sign-in with the password. The session counts only while
+        /// the login has the key.
+        /// </summary>
+        public Byte[]?         KeyBlob          { get; }
+
         #endregion
 
         #region Constructor(s)
@@ -74,7 +81,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                          String          Login,
                          String          RemoteAddress,
                          DateTimeOffset  Created,
-                         String          PasswordStamp)
+                         String          PasswordStamp,
+                         Byte[]?         KeyBlob  = null)
         {
 
             this.Token          = Token;
@@ -83,6 +91,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             this.Created        = Created;
             this.LastSeen       = Created;
             this.PasswordStamp  = PasswordStamp;
+            this.KeyBlob        = KeyBlob;
 
         }
 
@@ -103,8 +112,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// needs telling: every look-up checks the login as it is now.
     /// </para>
     /// <para>
-    /// The token is the session: whoever has it is signed in, so it lives in
-    /// an HttpOnly cookie that scripts cannot read, and nowhere else.
+    /// The token is the session: whoever has it is signed in. A browser's
+    /// lives in an HttpOnly cookie that scripts cannot read; a client that
+    /// signed in with an SSH key holds its own and sends it as a Bearer token.
     /// </para>
     /// </remarks>
     /// <param name="IdleTimeout">How long a session that is not used lasts.</param>
@@ -149,13 +159,15 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
-        #region Create(Account, RemoteAddress)
+        #region Create(Account, RemoteAddress, KeyBlob = null)
 
         /// <summary>
-        /// A new session for the given login.
+        /// A new session for the given login - signed in with the given SSH
+        /// key, where there is one.
         /// </summary>
         public Session Create(Account  Account,
-                              String   RemoteAddress)
+                              String   RemoteAddress,
+                              Byte[]?  KeyBlob = null)
         {
 
             Purge();
@@ -164,7 +176,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                       Account.Login,
                                       RemoteAddress,
                                       clock.GetUtcNow(),
-                                      StampOf(Account));
+                                      StampOf(Account),
+                                      KeyBlob);
 
             sessions[session.Token] = session;
 

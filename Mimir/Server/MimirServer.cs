@@ -125,6 +125,20 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public Replicator?                 Replication         { get; init; }
 
+        /// <summary>
+        /// The SSH keys of the logins, for signing in to the API with a key
+        /// (POST /api/v1/session/key); where null, those of
+        /// <see cref="Replication"/>, and without either no sign-in with a key.
+        /// </summary>
+        public SshKeys?                    SshKeys             { get; init; }
+
+        /// <summary>
+        /// The one-time password secrets of the logins, for "Authorization:
+        /// TOTP"; where null, those of <see cref="Replication"/>, and without
+        /// either no one-time passwords.
+        /// </summary>
+        public TotpSecrets?                Totp                { get; init; }
+
     }
 
 

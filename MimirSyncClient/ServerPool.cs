@@ -22,7 +22,10 @@ using System.Net;
 using System.Text;
 using System.Net.Security;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 
 #endregion
 
@@ -51,9 +54,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
     /// asked first again.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// A server counts as down where it cannot be reached, does not answer in
     /// time, or a gateway in front of it answers 502 or 504. Every other
     /// answer - an error of Mimir's included - is its answer.
+    /// </para>
+    /// <para>
+    /// With a password, every request carries it, as HTTP Basic. With an
+    /// SSH key, the pool signs in to each server when it first talks to it,
+    /// and sends the session's token as a Bearer token from then on; a token
+    /// the server does not take any more - it restarted, the session ran out -
+    /// is replaced by a new sign-in, and the request sent once more. Where
+    /// the server refuses the sign-in, its answer is the answer to the
+    /// request: a 401 as for a wrong password.
+    /// </para>
+    /// <para>
+    /// With a one-time password secret, every request carries a time-based
+    /// one-time password made of it just before it goes out, as
+    /// "Authorization: TOTP" - good for a minute and a half at most, wherever
+    /// it ends up. Making them is up to the program, as signing with a key.
+    /// </para>
     /// </remarks>
     public sealed class ServerPool : IDisposable
     {
@@ -67,6 +87,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
             public DateTimeOffset   DownUntil  { get; set; } = DateTimeOffset.MinValue;
             public Int32            Failures   { get; set; }
             public String?          LastError  { get; set; }
+            public String?          Token      { get; set; }
+            public DateTimeOffset   TokenUntil { get; set; }
+            public SemaphoreSlim    SigningIn  { get; } = new (1, 1);
         }
 
         #endregion
@@ -75,7 +98,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
 
         private readonly Lock                   padlock  = new();
         private readonly List<Member>           members  = [];
-        private readonly AuthenticationHeaderValue authorization;
+        private readonly AuthenticationHeaderValue? authorization;
+        private readonly SyncKey?               key;
+        private readonly Func<String>?          totp;
         private readonly TimeProvider           clock;
         private          SyncServer?            current;
 
@@ -111,6 +136,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         /// The login the requests are made with.
         /// </summary>
         public String    Login            { get; }
+
+        /// <summary>
+        /// The SSH key the pool signs in with; null where it sends a password.
+        /// </summary>
+        public SyncKey?  Key              => key;
+
+        /// <summary>
+        /// Whether the pool signs in with one-time passwords.
+        /// </summary>
+        public Boolean   UsesTotp         => totp is not null;
 
         /// <summary>
         /// How long a server may take to accept a connection.
@@ -160,6 +195,51 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
             this.Login          = Login;
             this.authorization  = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{Login}:{Password}")));
             this.clock          = Clock ?? TimeProvider.System;
+
+            foreach (var server in Servers)
+                Add(server);
+
+            if (members.Count == 0)
+                throw new ArgumentException("A client needs at least one server.", nameof(Servers));
+
+        }
+
+        /// <summary>
+        /// The servers, the preferred first, the login, and what makes the
+        /// time-based one-time password of its secret for now - asked anew for
+        /// every request.
+        /// </summary>
+        public ServerPool(IEnumerable<SyncServer>  Servers,
+                          String                   Login,
+                          Func<String>             Totp,
+                          TimeProvider?            Clock = null)
+        {
+
+            this.Login  = Login;
+            this.totp   = Totp;
+            this.clock  = Clock ?? TimeProvider.System;
+
+            foreach (var server in Servers)
+                Add(server);
+
+            if (members.Count == 0)
+                throw new ArgumentException("A client needs at least one server.", nameof(Servers));
+
+        }
+
+        /// <summary>
+        /// The servers, the preferred first, and the login and the SSH key it
+        /// signs in to them with.
+        /// </summary>
+        public ServerPool(IEnumerable<SyncServer>  Servers,
+                          String                   Login,
+                          SyncKey                  Key,
+                          TimeProvider?            Clock = null)
+        {
+
+            this.Login  = Login;
+            this.key    = Key;
+            this.clock  = Clock ?? TimeProvider.System;
 
             foreach (var server in Servers)
                 Add(server);
@@ -241,7 +321,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                  Timeout      = Timeout.InfiniteTimeSpan
                              };
 
-                client.DefaultRequestHeaders.Authorization = authorization;
+                if (authorization is not null)
+                    client.DefaultRequestHeaders.Authorization = authorization;
                 client.DefaultRequestHeaders.UserAgent.ParseAdd("MimirSyncClient/1.0");
 
                 return Member.Client = client;
@@ -294,7 +375,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
 
                 try
                 {
-                    return (member.Server, await SendAsync(member, Request(member.Server), Completion, Wait, CancellationToken).ConfigureAwait(false));
+
+                    var (response, stale) = await SendAsync(member, Request(member.Server), Completion, Wait, CancellationToken).ConfigureAwait(false);
+
+                    // The token it does not take any more is forgotten: once
+                    // more, with a new sign-in.
+                    if (stale)
+                    {
+                        response.Dispose();
+                        (response, _) = await SendAsync(member, Request(member.Server), Completion, Wait, CancellationToken).ConfigureAwait(false);
+                    }
+
+                    return (member.Server, response);
+
                 }
                 catch (ServerFailedException e)
                 {
@@ -331,7 +424,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
             if (member is null)
                 throw new ArgumentException($"{Server} is none of the pool's servers.", nameof(Server));
 
-            return await SendAsync(member, Request, Completion, Wait, CancellationToken).ConfigureAwait(false);
+            return (await SendAsync(member, Request, Completion, Wait, CancellationToken).ConfigureAwait(false)).Response;
 
         }
 
@@ -382,12 +475,49 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
 
         #region (private) SendAsync(Member, Request, Completion, Wait, CancellationToken)
 
-        private async Task<HttpResponseMessage> SendAsync(Member                Member,
-                                                          HttpRequestMessage    Request,
-                                                          HttpCompletionOption  Completion,
-                                                          TimeSpan              Wait,
-                                                          CancellationToken     CancellationToken)
+        /// <summary>
+        /// The answer of the server, and whether it did not take the token it
+        /// was sent - which is forgotten then.
+        /// </summary>
+        private async Task<(HttpResponseMessage Response, Boolean Stale)> SendAsync(Member                Member,
+                                                                                    HttpRequestMessage    Request,
+                                                                                    HttpCompletionOption  Completion,
+                                                                                    TimeSpan              Wait,
+                                                                                    CancellationToken     CancellationToken)
         {
+
+            String? token = null;
+
+            if (key is not null)
+            {
+
+                HttpResponseMessage? refused;
+
+                try
+                {
+                    (token, refused) = await TokenOfAsync(Member, CancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    Request.Dispose();
+                    throw;
+                }
+
+                if (refused is not null)
+                {
+                    Request.Dispose();
+                    Up(Member);
+                    return (refused, false);
+                }
+
+                Request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+            }
+
+            else if (totp is not null)
+                Request.Headers.TryAddWithoutValidation("Authorization",
+                                                        $"TOTP login=\"{Convert.ToBase64String(Encoding.UTF8.GetBytes(Login))}\", " +
+                                                        $"totp=\"{Convert.ToBase64String(Encoding.UTF8.GetBytes(totp()))}\"");
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
             timeout.CancelAfter(RequestTimeout + Wait);
@@ -430,7 +560,129 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
 
             Up(Member);
 
-            return response;
+            if (token is not null && response.StatusCode == HttpStatusCode.Unauthorized)
+            {
+                lock (padlock)
+                    if (Member.Token == token)
+                        Member.Token = null;
+                return (response, true);
+            }
+
+            return (response, false);
+
+        }
+
+        #endregion
+
+        #region (private) TokenOfAsync(Member, CancellationToken)
+
+        /// <summary>
+        /// The token of the session with the server - signed in for, where
+        /// there is none, or it is about to run out - or the answer of the
+        /// server that refused the sign-in.
+        /// </summary>
+        private async Task<(String? Token, HttpResponseMessage? Refused)> TokenOfAsync(Member             Member,
+                                                                                         CancellationToken  CancellationToken)
+        {
+
+            await Member.SigningIn.WaitAsync(CancellationToken).ConfigureAwait(false);
+
+            try
+            {
+
+                lock (padlock)
+                    if (Member.Token is String known && Member.TokenUntil > clock.GetUtcNow() + TimeSpan.FromMinutes(1))
+                        return (known, null);
+
+                var challengeResponse = await SignInStepAsync(Member, "api/v1/session/challenge", new JsonObject(), CancellationToken).ConfigureAwait(false);
+
+                if (!challengeResponse.IsSuccessStatusCode)
+                    return (null, challengeResponse);
+
+                String challenge;
+
+                using (challengeResponse)
+                {
+                    using var json = JsonDocument.Parse(await challengeResponse.Content.ReadAsByteArrayAsync(CancellationToken).ConfigureAwait(false));
+                    challenge = json.RootElement.GetProperty("challenge").GetString()!;
+                }
+
+                var signature = await key!.SignAsync(SyncKey.SignInData(Login, challenge), CancellationToken).ConfigureAwait(false);
+
+                var signInResponse = await SignInStepAsync(Member,
+                                                           "api/v1/session/key",
+                                                           new JsonObject {
+                                                               ["login"]      = Login,
+                                                               ["challenge"]  = challenge,
+                                                               ["publicKey"]  = key.PublicKey,
+                                                               ["signature"]  = Convert.ToBase64String(signature)
+                                                           },
+                                                           CancellationToken).ConfigureAwait(false);
+
+                if (!signInResponse.IsSuccessStatusCode)
+                    return (null, signInResponse);
+
+                using (signInResponse)
+                {
+
+                    using var json = JsonDocument.Parse(await signInResponse.Content.ReadAsByteArrayAsync(CancellationToken).ConfigureAwait(false));
+
+                    var token   = json.RootElement.GetProperty("token").GetString()!;
+                    var expires = json.RootElement.TryGetProperty("expires", out var until) && until.TryGetDateTimeOffset(out var parsed)
+                                      ? parsed
+                                      : clock.GetUtcNow() + TimeSpan.FromHours(1);
+
+                    lock (padlock)
+                    {
+                        Member.Token       = token;
+                        Member.TokenUntil  = expires;
+                    }
+
+                    return (token, null);
+
+                }
+
+            }
+            catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException)
+            {
+                throw new MimirApiException(HttpStatusCode.BadGateway, null, $"{Member.Server} signed in in a way this client does not know: {e.Message}");
+            }
+            finally
+            {
+                Member.SigningIn.Release();
+            }
+
+        }
+
+        /// <summary>
+        /// One request of the sign-in - down where the server cannot be reached.
+        /// </summary>
+        private async Task<HttpResponseMessage> SignInStepAsync(Member             Member,
+                                                                String             Path,
+                                                                JsonObject         Body,
+                                                                CancellationToken  CancellationToken)
+        {
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
+            timeout.CancelAfter(RequestTimeout);
+
+            try
+            {
+                return await ClientOf(Member).PostAsJsonAsync(Path, Body, timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is HttpRequestException or IOException ||
+                                      (e is OperationCanceledException && !CancellationToken.IsCancellationRequested))
+            {
+
+                var why = e is OperationCanceledException
+                              ? "no answer in time"
+                              : e.InnerException?.Message ?? e.Message;
+
+                Down(Member, why);
+
+                throw new ServerFailedException(Member.Server, why, e);
+
+            }
 
         }
 
@@ -480,7 +732,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         {
             lock (padlock)
                 foreach (var member in members)
+                {
                     member.Client?.Dispose();
+                    member.SigningIn.Dispose();
+                }
         }
 
         #endregion

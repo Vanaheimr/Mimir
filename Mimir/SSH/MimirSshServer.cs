@@ -19,6 +19,8 @@
 
 using System.Collections.Concurrent;
 
+using org.GraphDefined.Vanaheimr.Illias;
+
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Hermod.SSH;
 using org.GraphDefined.Vanaheimr.Hermod.SSH.Server;
@@ -57,6 +59,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// The logins' keys.
         /// </summary>
         public required SshKeys            Keys                 { get; init; }
+
+        /// <summary>
+        /// The logins' one-time password secrets: a login with one signs in
+        /// with keyboard-interactive, or with totp@open.charging.cloud, which
+        /// binds the token to the connection. Null for none.
+        /// </summary>
+        public TotpSecrets?                Totp                 { get; init; }
 
         /// <summary>
         /// The key this server is known by.
@@ -468,6 +477,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (Method == "publickey" && (PublicKeyBlob is null || Options.Keys.Find(Login, PublicKeyBlob) is null))
                 return $"the key '{Login}' signed in with is no key of its any more";
 
+            if (Method is UserAuthentication.KeyboardInteractiveMethod or SshSessionBoundTotp.MethodName && Options.Totp?.Of(Login) is null)
+                return $"'{Login}' has no one-time password secret any more";
+
             return null;
 
         }
@@ -672,7 +684,34 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private sealed class Authenticator(MimirSshServerOptions Options) : ISshUserAuthenticator
         {
 
-            public IReadOnlyList<String> OfferedMethods { get; } = [ "publickey" ];
+            public IReadOnlyList<String> OfferedMethods { get; } = Options.Totp is not null
+                                                                       ? [ "publickey", SshSessionBoundTotp.MethodName, UserAuthentication.KeyboardInteractiveMethod ]
+                                                                       : [ "publickey" ];
+
+            /// <summary>
+            /// The one-time password of the login's secret, asked for - where it
+            /// has one that is not to be bound to the connection.
+            /// </summary>
+            public ISshKeyboardInteractiveFactor? GetKeyboardInteractive(User_Id Username)
+
+                => Options.FileSystem.Accounts.Find(Username.ToString()) is not null &&
+                   Options.Totp?.Of(Username.ToString()) is TOTPConfig config &&
+                   config.TLSChannelBinding != true
+                       ? new HermodTotpKeyboardInteractive(config)
+                       : null;
+
+            /// <summary>
+            /// The one-time password of the login's secret, bound to this connection.
+            /// </summary>
+            public ValueTask<Boolean> AuthorizeSessionBoundTotpAsync(User_Id                Username,
+                                                                     String                 Totp,
+                                                                     ReadOnlyMemory<Byte>   Binding,
+                                                                     System.Net.IPAddress?  Client,
+                                                                     CancellationToken      CancellationToken = default)
+
+                => ValueTask.FromResult(Options.FileSystem.Accounts.Find(Username.ToString()) is not null &&
+                                        Options.Totp?.Of(Username.ToString()) is TOTPConfig config &&
+                                        SshSessionBoundTotp.Verify(config, Totp, Binding.Span));
 
             public ValueTask<Boolean> AuthorizePublicKeyAsync(SshPublicKeyAuthRequest  Request,
                                                               CancellationToken        CancellationToken = default)
