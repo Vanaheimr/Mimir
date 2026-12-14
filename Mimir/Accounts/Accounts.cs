@@ -375,6 +375,69 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
+        #region (internal) DocumentOf(Login) / PutDocument(Login, Document)
+
+        /// <summary>
+        /// The login as the JSON the replication sends to the other servers -
+        /// its password as the hash it is kept as - or null where there is none.
+        /// </summary>
+        internal String? DocumentOf(String Login)
+
+            => Find(Login) is Account account
+                   ? System.Text.Json.JsonSerializer.Serialize(RecordOf(account), JsonFile.Compact)
+                   : null;
+
+        /// <summary>
+        /// The login as another server has it now - or, with null, removed.
+        /// </summary>
+        internal void PutDocument(String   Login,
+                                  String?  Document)
+        {
+
+            if (!IsName(Login, out var problem))
+                throw new InvalidDataException(problem);
+
+            Account? account = null;
+
+            if (Document is not null)
+            {
+
+                var record = System.Text.Json.JsonSerializer.Deserialize<AccountRecord>(Document, JsonFile.Compact)
+                                 ?? throw new InvalidDataException($"No login in '{Document}'.");
+
+                if (record.Login != Login)
+                    throw new InvalidDataException($"The document of '{Login}' is the one of '{record.Login}'.");
+
+                account = new Account(Login,
+                                      record.Password is not null
+                                          ? SecurePassword.TryParse(record.Password) ?? throw new InvalidDataException($"The password of '{Login}' is no PHC hash.")
+                                          : null,
+                                      CheckedGroups(record.Groups),
+                                      record.Created,
+                                      record.Quota is >= 0 ? record.Quota : null);
+
+            }
+
+            lock (padlock)
+            {
+                Replace([ .. accounts.Where(other => other.Login != Login), .. account is not null ? [ account ] : Array.Empty<Account>() ]);
+            }
+
+            Raise(Login);
+
+        }
+
+        private static AccountRecord RecordOf(Account Account)
+
+            => new (Account.Login,
+                    Account.Password?.ToString(),
+                    [ .. Account.Groups ],
+                    Account.Created,
+                    Account.Quota);
+
+        #endregion
+
+
         #region (private) Change(Login, Changed)
 
         private Account Change(String                 Login,
@@ -439,11 +502,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             if (FilePath is not null)
                 JsonFile.Write(FilePath,
-                               new AccountsFile([ .. sorted.Select(account => new AccountRecord(account.Login,
-                                                                                               account.Password?.ToString(),
-                                                                                               [ .. account.Groups ],
-                                                                                               account.Created,
-                                                                                               account.Quota)) ]));
+                               new AccountsFile([ .. sorted.Select(RecordOf) ]));
 
             accounts = sorted;
 

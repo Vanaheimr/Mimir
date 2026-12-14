@@ -50,6 +50,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                                      Encoder                 = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
                                                                  };
 
+        /// <summary>
+        /// The same, on one line: for the documents the replication sends.
+        /// </summary>
+        internal static readonly JsonSerializerOptions Compact = new(Options) { WriteIndented = false };
+
         #endregion
 
 

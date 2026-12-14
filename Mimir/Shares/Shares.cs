@@ -133,6 +133,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region Events
+
+        /// <summary>
+        /// A link was made or taken back: its id, once the change is saved.
+        /// Links that expired are dropped at the next change, without a word.
+        /// </summary>
+        public event Action<String>? Changed;
+
+        #endregion
+
         #region Constructor(s)
 
         /// <summary>
@@ -219,6 +229,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 Replace([ .. Working(now), share ]);
             }
 
+            Raise(share.Id);
+
             return (share, token);
 
         }
@@ -284,9 +296,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 Replace(Working(clock.GetUtcNow()).Where(share => share.Id != Id));
 
-                return true;
-
             }
+
+            Raise(Id);
+
+            return true;
 
         }
 
@@ -296,22 +310,106 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public Int32 RemoveAll(String Login)
         {
 
+            String[] removed;
+
             lock (padlock)
             {
 
-                var count = shares.Count(share => share.Login == Login);
+                removed = [ .. shares.Where(share => share.Login == Login).Select(share => share.Id) ];
 
-                if (count > 0)
+                if (removed.Length > 0)
                     Replace(Working(clock.GetUtcNow()).Where(share => share.Login != Login));
 
-                return count;
-
             }
+
+            foreach (var id in removed)
+                Raise(id);
+
+            return removed.Length;
 
         }
 
         #endregion
 
+
+        #region (internal) DocumentOf(Id) / PutDocument(Id, Document)
+
+        /// <summary>
+        /// The link as the JSON the replication sends to the other servers - or
+        /// null where there is none.
+        /// </summary>
+        internal String? DocumentOf(String Id)
+
+            => Get(Id) is Share share
+                   ? System.Text.Json.JsonSerializer.Serialize(RecordOf(share), JsonFile.Compact)
+                   : null;
+
+        /// <summary>
+        /// The link as another server has it now - or, with null, taken back.
+        /// </summary>
+        internal void PutDocument(String   Id,
+                                  String?  Document)
+        {
+
+            Share? share = null;
+
+            if (Document is not null)
+            {
+
+                var record = System.Text.Json.JsonSerializer.Deserialize<ShareRecord>(Document, JsonFile.Compact)
+                                 ?? throw new InvalidDataException($"No link in '{Document}'.");
+
+                if (record.Id != Id || record.TokenHash.Length != 64 || !record.TokenHash.All(Char.IsAsciiHexDigitLower) || record.TokenHash[..IdLength] != Id ||
+                    !Accounts.IsName(record.Login, out _) || !VirtualPath.TryParse(record.Path, out var path, out _))
+                    throw new InvalidDataException($"'{Document}' is no link.");
+
+                share = new Share(Id,
+                                  record.Login,
+                                  path,
+                                  record.Created,
+                                  record.Expires,
+                                  record.Password is not null
+                                      ? SecurePassword.TryParse(record.Password) ?? throw new InvalidDataException($"The password of the link {Id} is no PHC hash.")
+                                      : null,
+                                  record.TokenHash);
+
+            }
+
+            lock (padlock)
+            {
+                Replace([ .. shares.Where(other => other.Id != Id), .. share is not null ? [ share ] : Array.Empty<Share>() ]);
+            }
+
+            Raise(Id);
+
+        }
+
+        private static ShareRecord RecordOf(Share Share)
+
+            => new (Share.Id,
+                    Share.Login,
+                    Share.Path.ToString(),
+                    Share.Created,
+                    Share.Expires,
+                    Share.Password?.ToString(),
+                    Share.TokenHash);
+
+        private void Raise(String Id)
+        {
+            foreach (var handler in Changed?.GetInvocationList().Cast<Action<String>>() ?? [])
+            {
+                try
+                {
+                    handler(Id);
+                }
+                catch
+                {
+                    // The change is made and saved; a handler that failed is its own problem.
+                }
+            }
+        }
+
+        #endregion
 
         #region (private) Working(Now) / Replace(Shares)
 
@@ -333,13 +431,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             if (FilePath is not null)
                 JsonFile.Write(FilePath,
-                               new SharesFile([ .. sorted.Select(share => new ShareRecord(share.Id,
-                                                                                         share.Login,
-                                                                                         share.Path.ToString(),
-                                                                                         share.Created,
-                                                                                         share.Expires,
-                                                                                         share.Password?.ToString(),
-                                                                                         share.TokenHash)) ]));
+                               new SharesFile([ .. sorted.Select(RecordOf) ]));
 
             shares = sorted;
 

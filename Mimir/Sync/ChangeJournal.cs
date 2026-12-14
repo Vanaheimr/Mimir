@@ -195,13 +195,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         {
 
             TaskCompletionSource woken;
+            JournalEntry         entry;
 
             lock (padlock)
             {
 
                 last++;
 
-                entries.Enqueue(new JournalEntry(last, clock.GetUtcNow(), Kind, Login, Storage, Inside, From, Entry, Sha256, RescanFor));
+                entry = new JournalEntry(last, clock.GetUtcNow(), Kind, Login, Storage, Inside, From, Entry, Sha256, RescanFor);
+
+                entries.Enqueue(entry);
 
                 while (entries.Count > Capacity)
                     entries.Dequeue();
@@ -213,7 +216,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             woken.TrySetResult();
 
+            try
+            {
+                Recorded?.Invoke(entry);
+            }
+            catch
+            {
+                // The change is recorded; a handler that failed is its own problem.
+            }
+
         }
+
+        /// <summary>
+        /// A change was recorded - outside the lock. The replication listens.
+        /// </summary>
+        internal event Action<JournalEntry>? Recorded;
 
         #endregion
 

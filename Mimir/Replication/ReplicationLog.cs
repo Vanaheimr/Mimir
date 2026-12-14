@@ -1,0 +1,608 @@
+/*
+ * Copyright (c) 2010-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of Vanaheimr Mimir <https://www.github.com/Vanaheimr/Mimir>
+ *
+ * Licensed under the Affero GPL license, Version 3.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.gnu.org/licenses/agpl.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using System.Text;
+using System.Diagnostics.CodeAnalysis;
+using System.Text.Json;
+using System.Security.Cryptography;
+
+#endregion
+
+namespace org.GraphDefined.Vanaheimr.Mimir
+{
+
+    /// <summary>
+    /// One line of the replication journal: the state a replicated thing has
+    /// had since the change with this number.
+    /// </summary>
+    /// <param name="Sequence">The number of the change on this server.</param>
+    /// <param name="Root">What it belongs to: "home/alice", "mount/team", "config".</param>
+    /// <param name="Path">Where it is in there.</param>
+    /// <param name="State">Its state.</param>
+    public sealed record ReplicaEntry(Int64         Sequence,
+                                      String        Root,
+                                      VirtualPath   Path,
+                                      ReplicaState  State);
+
+
+    /// <summary>
+    /// What a server knows about everything it replicates - every file, every
+    /// directory, every piece of the configuration, removed ones included -
+    /// and the journal of how that came to be, kept on the disk.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The journal is a file of JSON lines, one per change, appended to and
+    /// read once at start. It holds states, not steps: where something changed
+    /// three times, the last line counts, and the lines before it are dropped
+    /// when the file is written anew, now and then. Other servers ask for the
+    /// lines after the number they had last, and get the state of everything
+    /// that changed since.
+    /// </para>
+    /// <para>
+    /// The directory also holds the server's id - made up at the first start.
+    /// A copy of the directory on another server would make two servers one:
+    /// a server set up anew from a backup is given a new id by removing
+    /// node.json.
+    /// </para>
+    /// </remarks>
+    public sealed class ReplicationLog : IDisposable
+    {
+
+        #region (private records) node.json
+
+        private sealed record NodeFile(String Id, DateTimeOffset? Founded);
+
+        #endregion
+
+        #region Data
+
+        private readonly Lock                                       padlock     = new();
+        private readonly Dictionary<String, ReplicaEntry>           index       = new (StringComparer.Ordinal);
+        private readonly Dictionary<String, HashSet<String>>        bySha256    = new (StringComparer.Ordinal);
+        private readonly SortedDictionary<Int64, String>            bySequence  = new ();
+        private          FileStream?                                file;
+        private          Int64                                      last;
+        private          Int64                                      lines;
+        private          TaskCompletionSource                       next        = new (TaskCreationOptions.RunContinuationsAsynchronously);
+
+        #endregion
+
+        #region Properties
+
+        /// <summary>
+        /// Where the journal and the id are; null for a journal in memory only.
+        /// </summary>
+        public String?  Directory    { get; }
+
+        /// <summary>
+        /// This server's id: 16 hex digits, made up once.
+        /// </summary>
+        public String   NodeId       { get; }
+
+        /// <summary>
+        /// When this server began to replicate: when its journal was made.
+        /// </summary>
+        public DateTimeOffset  Founded  { get; }
+
+        /// <summary>
+        /// The number of the last change.
+        /// </summary>
+        public Int64    Last
+        {
+            get
+            {
+                lock (padlock)
+                    return last;
+            }
+        }
+
+        /// <summary>
+        /// How many things - removed ones included - are known.
+        /// </summary>
+        public Int32    Count
+        {
+            get
+            {
+                lock (padlock)
+                    return index.Count;
+            }
+        }
+
+        #endregion
+
+        #region Events
+
+        /// <summary>
+        /// A line was appended - outside the lock.
+        /// </summary>
+        public event Action<ReplicaEntry>? Appended;
+
+        #endregion
+
+        #region Constructor(s)
+
+        /// <summary>
+        /// The journal in the given directory - empty, and with a new id, where
+        /// there is none yet.
+        /// </summary>
+        /// <param name="Directory">Where it is kept; null to keep it in memory only, as the tests do.</param>
+        /// <param name="NodeId">The id to use for a journal in memory.</param>
+        public ReplicationLog(String?  Directory,
+                              String?  NodeId   = null)
+        {
+
+            if (Directory is null)
+            {
+                this.NodeId   = NodeId ?? NewId();
+                this.Founded  = DateTimeOffset.UtcNow;
+                return;
+            }
+
+            this.Directory = Path.GetFullPath(Directory);
+            System.IO.Directory.CreateDirectory(this.Directory);
+
+            var nodeFile = Path.Combine(this.Directory, "node.json");
+            var journal  = Path.Combine(this.Directory, "journal.jsonl");
+
+            // An id without its journal would count its changes from 1 again -
+            // numbers the other servers have seen already: a new server.
+            if (JsonFile.Read<NodeFile>(nodeFile) is NodeFile node && IsId(node.Id) && File.Exists(journal))
+            {
+                this.NodeId   = node.Id;
+                this.Founded  = node.Founded ?? File.GetCreationTimeUtc(nodeFile);
+            }
+
+            else
+            {
+                this.NodeId   = NodeId ?? NewId();
+                this.Founded  = DateTimeOffset.UtcNow;
+                JsonFile.Write(nodeFile, new NodeFile(this.NodeId, this.Founded));
+                File.WriteAllBytes(journal, []);
+            }
+
+            if (File.Exists(journal))
+                foreach (var line in File.ReadLines(journal, Encoding.UTF8))
+                {
+
+                    // A line cut short by a crash is the last one; it is lost,
+                    // as its change was never answered as done.
+                    if (TryParse(line, out var entry))
+                    {
+                        Index(entry);
+                        last = Math.Max(last, entry.Sequence);
+                        lines++;
+                    }
+
+                }
+
+            if (lines > 2 * index.Count + 1000)
+                Rewrite();
+
+            file = new FileStream(journal, FileMode.Append, FileAccess.Write, FileShare.Read);
+
+        }
+
+        private static String NewId()
+
+            => Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
+
+        /// <summary>
+        /// Whether the text is a server id: 16 lower-case hex digits.
+        /// </summary>
+        public static Boolean IsId(String? Text)
+
+            => Text is { Length: 16 } && Text.All(Char.IsAsciiHexDigitLower);
+
+        #endregion
+
+
+        #region Find(Root, Path) / Below(Root, Path) / WithSha256(Sha256) / Roots()
+
+        /// <summary>
+        /// What is known about the thing, or null.
+        /// </summary>
+        public ReplicaEntry? Find(String       Root,
+                                  VirtualPath  Path)
+        {
+            lock (padlock)
+                return index.TryGetValue(Key(Root, Path), out var entry) ? entry : null;
+        }
+
+        /// <summary>
+        /// Everything known below the path - not the path itself - deepest first.
+        /// </summary>
+        public IReadOnlyList<ReplicaEntry> Below(String       Root,
+                                                 VirtualPath  Path)
+        {
+
+            var prefix = Key(Root, Path);
+
+            if (!prefix.EndsWith('/'))
+                prefix += "/";
+
+            lock (padlock)
+                return [ .. index.Where (pair  => pair.Key.StartsWith(prefix, StringComparison.Ordinal)).
+                                  Select(pair  => pair.Value).
+                                  OrderByDescending(entry => entry.Path.Segments.Count).
+                                  ThenBy(entry => entry.Path.ToString(), StringComparer.Ordinal) ];
+
+        }
+
+        /// <summary>
+        /// The files that are there with the given SHA-256.
+        /// </summary>
+        public IReadOnlyList<ReplicaEntry> WithSha256(String Sha256)
+        {
+            lock (padlock)
+                return bySha256.TryGetValue(Sha256, out var keys)
+                           ? [ .. keys.Select(key => index[key]) ]
+                           : [];
+        }
+
+        /// <summary>
+        /// Every root something is known of.
+        /// </summary>
+        public IReadOnlyList<String> Roots()
+        {
+            lock (padlock)
+                return [ .. index.Values.Select(entry => entry.Root).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal) ];
+        }
+
+        #endregion
+
+        #region Append(Root, Path, State) / AppendLocal(Root, Path, Make)
+
+        /// <summary>
+        /// A new state of the thing, as another server made it.
+        /// </summary>
+        public ReplicaEntry Append(String        Root,
+                                   VirtualPath   Path,
+                                   ReplicaState  State)
+
+            => AppendLocal(Root, Path, _ => State);
+
+        /// <summary>
+        /// A new state of the thing, made with the number its change gets -
+        /// for a change of this server, whose version counts that number.
+        /// </summary>
+        public ReplicaEntry AppendLocal(String                     Root,
+                                        VirtualPath                Path,
+                                        Func<Int64, ReplicaState>  Make)
+        {
+
+            ReplicaEntry          entry;
+            TaskCompletionSource  woken;
+
+            lock (padlock)
+            {
+
+                entry = new ReplicaEntry(last + 1, Root, Path, Make(last + 1));
+
+                if (file is not null)
+                {
+                    file.Write(Serialize(entry));
+                    file.Flush(flushToDisk: true);
+                    lines++;
+                }
+
+                last = entry.Sequence;
+
+                Index(entry);
+
+                if (file is not null && lines > 2 * index.Count + 1000)
+                {
+                    file.Dispose();
+                    Rewrite();
+                    file = new FileStream(System.IO.Path.Combine(Directory!, "journal.jsonl"), FileMode.Append, FileAccess.Write, FileShare.Read);
+                }
+
+                woken  = next;
+                next   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            }
+
+            woken.TrySetResult();
+            Appended?.Invoke(entry);
+
+            return entry;
+
+        }
+
+        #endregion
+
+        #region Since(After, Max, out More) / WaitAsync(After, CancellationToken)
+
+        /// <summary>
+        /// What changed after the given number, oldest first, at most Max of it.
+        /// </summary>
+        public IReadOnlyList<ReplicaEntry> Since(Int64        After,
+                                                 Int32        Max,
+                                                 out Boolean  More)
+        {
+
+            lock (padlock)
+            {
+
+                var changed = bySequence.SkipWhile(pair => pair.Key <= After).
+                                         Take(Max + 1).
+                                         Select(pair => index[pair.Value]).
+                                         ToList();
+
+                More = changed.Count > Max;
+
+                return More ? changed[..Max] : changed;
+
+            }
+
+        }
+
+        /// <summary>
+        /// Done once there is a change after the given number.
+        /// </summary>
+        public async Task WaitAsync(Int64              After,
+                                    CancellationToken  CancellationToken)
+        {
+
+            Task woken;
+
+            lock (padlock)
+            {
+                if (last > After)
+                    return;
+                woken = next.Task;
+            }
+
+            await woken.WaitAsync(CancellationToken).ConfigureAwait(false);
+
+        }
+
+        #endregion
+
+
+        #region (private) Index(Entry) / Key(Root, Path)
+
+        private void Index(ReplicaEntry Entry)
+        {
+
+            var key = Key(Entry.Root, Entry.Path);
+
+            if (index.TryGetValue(key, out var before))
+            {
+
+                bySequence.Remove(before.Sequence);
+
+                if (before.State.Sha256 is String old && bySha256.TryGetValue(old, out var had))
+                {
+                    had.Remove(key);
+                    if (had.Count == 0)
+                        bySha256.Remove(old);
+                }
+
+            }
+
+            index[key] = Entry;
+            bySequence[Entry.Sequence] = key;
+
+            if (Entry.State is { Kind: ReplicaKind.File, Deleted: false, Sha256: String sha256 })
+            {
+                if (!bySha256.TryGetValue(sha256, out var keys))
+                    bySha256[sha256] = keys = new HashSet<String>(StringComparer.Ordinal);
+                keys.Add(key);
+            }
+
+        }
+
+        private static String Key(String       Root,
+                                  VirtualPath  Path)
+
+            => Root + Path.ToString();
+
+        #endregion
+
+        #region (private) Rewrite()
+
+        /// <summary>
+        /// The journal written anew, with the last line of everything only.
+        /// </summary>
+        private void Rewrite()
+        {
+
+            var journal    = Path.Combine(Directory!, "journal.jsonl");
+            var temporary  = journal + ".tmp";
+
+            using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+
+                foreach (var key in bySequence.Values)
+                    stream.Write(Serialize(index[key]));
+
+                stream.Flush(flushToDisk: true);
+
+            }
+
+            File.Move(temporary, journal, overwrite: true);
+
+            lines = index.Count;
+
+        }
+
+        #endregion
+
+        #region (static) Serialize(Entry) / TryParse(Line, out Entry)
+
+        /// <summary>
+        /// One line of JSON, with its line feed.
+        /// </summary>
+        public static Byte[] Serialize(ReplicaEntry Entry)
+        {
+
+            using var buffer = new MemoryStream();
+
+            using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = JsonFile.Options.Encoder }))
+                Write(writer, Entry);
+
+            buffer.WriteByte((Byte) '\n');
+
+            return buffer.ToArray();
+
+        }
+
+        /// <summary>
+        /// The entry as JSON - in the journal, and as the replication API sends it.
+        /// </summary>
+        public static void Write(Utf8JsonWriter  Writer,
+                                 ReplicaEntry    Entry)
+        {
+
+            var state = Entry.State;
+
+            Writer.WriteStartObject();
+            Writer.WriteNumber("seq",   Entry.Sequence);
+            Writer.WriteString("root",  Entry.Root);
+            Writer.WriteString("path",  Entry.Path.ToString());
+
+            Writer.WriteStartObject("version");
+            foreach (var (node, counter) in state.Version.Counters)
+                Writer.WriteNumber(node, counter);
+            Writer.WriteEndObject();
+
+            Writer.WriteString("kind",  state.Kind switch { ReplicaKind.File => "file", ReplicaKind.Directory => "directory", _ => "document" });
+
+            if (state.Deleted)
+                Writer.WriteBoolean("deleted", true);
+
+            if (state.Kind == ReplicaKind.File && !state.Deleted)
+                Writer.WriteNumber("length", state.Length);
+
+            Writer.WriteNumber("modified", state.Modified);
+
+            if (state.Sha256 is not null)
+                Writer.WriteString("sha256", state.Sha256);
+
+            if (state.Document is not null)
+                Writer.WriteString("document", state.Document);
+
+            Writer.WriteString("origin", state.Origin);
+
+            if (state.Founded != 0)
+                Writer.WriteNumber("founded", state.Founded);
+
+            Writer.WriteEndObject();
+
+        }
+
+        /// <summary>
+        /// The entry in a line of JSON, as written by <see cref="Write"/>.
+        /// </summary>
+        public static Boolean TryParse(String                                    Line,
+                                       [NotNullWhen(true)] out ReplicaEntry?     Entry)
+        {
+
+            Entry = null;
+
+            try
+            {
+                using var json = JsonDocument.Parse(Line);
+                return TryRead(json.RootElement, out Entry);
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
+
+        }
+
+        /// <summary>
+        /// The entry in a JSON object, as written by <see cref="Write"/>.
+        /// </summary>
+        public static Boolean TryRead(JsonElement                               Json,
+                                      [NotNullWhen(true)] out ReplicaEntry?     Entry)
+        {
+
+            Entry = null;
+
+            if (Json.ValueKind != JsonValueKind.Object ||
+                !Json.TryGetProperty("seq",      out var seq)      || !seq.TryGetInt64(out var sequence)       ||
+                !Json.TryGetProperty("root",     out var root)     || root.GetString()   is not String rootText ||
+                !Json.TryGetProperty("path",     out var path)     || !VirtualPath.TryParse(path.GetString(), out var virtualPath, out _) ||
+                !Json.TryGetProperty("version",  out var version)  || version.ValueKind != JsonValueKind.Object  ||
+                !Json.TryGetProperty("kind",     out var kind)     ||
+                !Json.TryGetProperty("modified", out var modified) || !modified.TryGetInt64(out var ticks)    ||
+                !Json.TryGetProperty("origin",   out var origin)   || origin.GetString() is not String originText)
+                return false;
+
+            var counters = new List<KeyValuePair<String, Int64>>();
+
+            foreach (var counter in version.EnumerateObject())
+            {
+                if (!counter.Value.TryGetInt64(out var value))
+                    return false;
+                counters.Add(new (counter.Name, value));
+            }
+
+            ReplicaKind? replicaKind = kind.GetString() switch {
+                                           "file"       => ReplicaKind.File,
+                                           "directory"  => ReplicaKind.Directory,
+                                           "document"   => ReplicaKind.Document,
+                                           _            => null
+                                       };
+
+            if (replicaKind is null)
+                return false;
+
+            var deleted  = Json.TryGetProperty("deleted",  out var d) && d.ValueKind == JsonValueKind.True;
+            var length   = Json.TryGetProperty("length",   out var l) && l.TryGetInt64(out var bytes) ? bytes : 0;
+            var sha256   = Json.TryGetProperty("sha256",   out var h) ? h.GetString() : null;
+            var document = Json.TryGetProperty("document", out var c) ? c.GetString() : null;
+            var founded  = Json.TryGetProperty("founded",  out var f) && f.TryGetInt64(out var born) ? born : 0;
+
+            if (sha256 is not null && (sha256.Length != 64 || !sha256.All(Char.IsAsciiHexDigitLower)))
+                return false;
+
+            if (replicaKind == ReplicaKind.File && !deleted && sha256 is null)
+                return false;
+
+            Entry = new ReplicaEntry(sequence,
+                                     rootText,
+                                     virtualPath,
+                                     new ReplicaState(VersionVector.Of(counters), replicaKind.Value, deleted, length, ticks, sha256, document, originText, founded));
+
+            return true;
+
+        }
+
+        #endregion
+
+        #region Dispose()
+
+        public void Dispose()
+        {
+            lock (padlock)
+            {
+                file?.Dispose();
+                file = null;
+            }
+        }
+
+        #endregion
+
+    }
+
+}

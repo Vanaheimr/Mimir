@@ -342,6 +342,51 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
+        #region (internal) DocumentOf(Login) / PutDocument(Login, Document)
+
+        /// <summary>
+        /// The login's file as it is - for the replication - or null where it has none.
+        /// </summary>
+        internal String? DocumentOf(String Login)
+
+            => FileOf(Login) is String file && File.Exists(file)
+                   ? File.ReadAllText(file)
+                   : null;
+
+        /// <summary>
+        /// The login's file as another server has it now - or, with null, gone.
+        /// </summary>
+        internal void PutDocument(String   Login,
+                                  String?  Document)
+        {
+
+            if (FileOf(Login) is not String file)
+                return;
+
+            if (Document is null)
+            {
+                if (File.Exists(file))
+                    File.Delete(file);
+            }
+
+            else
+            {
+
+                System.IO.Directory.CreateDirectory(Directory!);
+
+                var temporary = file + ".tmp";
+                File.WriteAllText(temporary, Document);
+                File.Move(temporary, file, overwrite: true);
+
+            }
+
+            Raise(Login);
+
+        }
+
+        #endregion
+
+
         #region (private) FileOf(Login) / Raise(Login)
 
         /// <summary>

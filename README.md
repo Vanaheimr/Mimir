@@ -30,6 +30,7 @@ repository as a submodule beside Hermod and Styx.
 | `Mimir/WebDAV/` | `IfHeader`, the If header of RFC 4918, parsed |
 | `Mimir/Shares/` | the links for people without a login in `shares.json` — only the hashes of their tokens. See below |
 | `Mimir/SSH/` | `MimirSshServer`: Hermod's SSH server, public keys only, with `SshKeys` — one OpenSSH authorized_keys file per login — and `MimirSftpFileSystem`, the virtual file system over SFTP. See below |
+| `Mimir/Replication/` | `Replicator`: two or more servers that keep their files and logins alike — `ReplicationLog` (the journal of everything replicated, with a `VersionVector` per file), `Peers` (the other servers, in `peers.json`). See below |
 | `Mimir/Server/` | `MimirServer`: Hermod's HTTP server, the API under `/api` (sessions in `MimirServer.Session.cs`, files in `MimirServer.Files.cs`, links in `MimirServer.Shares.cs`), WebDAV under `/dav` (`MimirServer.WebDAV.cs`), and the frontend as a single-page application with a strict CSP; `SessionStore`, `LoginThrottle`, and `FileHTTP` for ranges and preconditions |
 | `Frontend/` | the web frontend: TypeScript, SCSS, webpack — no framework. Built by `Mimir.csproj` and embedded into the assembly. See below |
 | `MimirTests/` | NUnit tests of all of the above |
@@ -173,6 +174,64 @@ What would not fit is refused before it is read where its length is known,
 and otherwise when it arrives — `507`. A login above a quota made smaller
 may still replace files with smaller ones and remove; mounts are not
 counted.
+
+## Replication
+
+Two or more servers — on machines of their own — that keep alike, so that a
+client can go to another one when its own is down. Each is a full server:
+no master, every one takes changes, and they hand them on to each other.
+
+**What replicates.** The private directory of every login; every mount that
+the other server has at the same path — the directory it is in may differ,
+and a mount only one server has stays its own; the logins with their
+passwords, groups and quotas, their SSH keys, and the links for people
+without a login. Not the mounts themselves (each server has its own disks),
+nor the WebDAV locks, the browsers signed in, the uploads in pieces going
+on, or the change journal of the sync clients: those are each server's own.
+
+**How.** Every server keeps the state of everything it replicates in
+`replication/journal.jsonl` — a file of JSON lines, appended to, written
+anew now and then with the last line of everything only — each with a
+version vector: for every server that changed it, the number of its last
+change. What changes through Mimir is compared with the disk and gets a new
+version; what changes behind Mimir's back is found by a scan, at the start
+and every 10 minutes. A server asks each peer, in a long poll, for what
+changed since the number it had last, and applies it where its version
+follows the one it has. The bytes come by their SHA-256 — from a file it has
+already, where it has one with them (a move costs no transfer), or else from
+the peer — and are checked against it; the time of the change comes along,
+and so the ETag is the same on every server. Before a change is applied, the
+file is compared with the disk once more: a change made here a moment ago is
+not overwritten unseen. A disk that is not there — a mount whose directory is
+missing — is not taken for everything on it removed.
+
+**Conflicts.** A file changed on two servers before either saw the other's
+change: every server makes the same choice. Something wins over nothing — a
+change over a removal; a directory over a file; then the later time of change,
+then the greater server id. The other is kept beside it, on every server, as
+`report.sync-conflict-20261210-080000-a1b2c3d4.txt` — the time of the change
+that lost, and the server it was made on. A directory removed on one server
+while something came into it on another is kept, with that. A login or link
+changed on both: the later change wins, without a copy. What was there before
+a server replicated — what its first scan finds — gives way to every change,
+and of two such states the one of the server that began first wins: a new
+server that joins takes the logins of the others, the first login it made up
+for itself included.
+
+**The peers.** `peers.json` — beside `users.json`, and as secret as it — has
+for every peer its name, URL, the secret both share, and, for a self-signed
+certificate, its SHA-256 to pin it. `GET /api/v1/replication/log?since=&max=&wait=`
+and `GET /api/v1/replication/content/{sha256}` are for them only, with
+`Authorization: Bearer <secret>` — never for a login — and are `404` on a
+server without peers. A peer is trusted with everything: it may change every
+file and every login. Plain `http://` sends the secret and every file in the
+clear.
+
+**Ids.** `replication/node.json` holds the server's id, made up at its first
+start. A copy of the configuration directory on another machine would make two
+servers one: remove `node.json` there, or the whole `replication/`, for a new
+id. A journal that is lost makes a new id as well — its numbers are known to
+the peers already.
 
 ## Links for people without a login
 

@@ -119,6 +119,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public Shares                      Shares              { get; init; } = new (null);
 
+        /// <summary>
+        /// The replication with other servers, which their requests are for;
+        /// null for none.
+        /// </summary>
+        public Replicator?                 Replication         { get; init; }
+
     }
 
 
@@ -305,6 +311,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             MapFiles  (api);
             MapShares (api);
             MapSync   (api);
+            MapReplication(api);
 
         }
 
