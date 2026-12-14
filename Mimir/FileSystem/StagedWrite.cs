@@ -95,7 +95,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public ValueTask<FileEntry> CommitAsync(Boolean            Overwrite,
                                                 CancellationToken  CancellationToken = default)
 
-            => CommitAsync(Overwrite, null, null, CancellationToken);
+            => CommitAsync(Overwrite, null, null, null, CancellationToken);
 
         /// <summary>
         /// Make it the file, all of it at once - after asking again whether the
@@ -106,14 +106,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <param name="Overwrite">Whether a file that is there by now is replaced.</param>
         /// <param name="Precondition">What has to hold for the file as it is right before it is replaced.</param>
         /// <param name="Sha256">The SHA-256 of what was written, where the writer knows it - for one written from the start to the end.</param>
+        /// <param name="LastModified">The time of the last change the file is to have, where the writer says.</param>
         /// <param name="CancellationToken">Stops the commit; the file then stays as it was.</param>
         public async ValueTask<FileEntry> CommitAsync(Boolean            Overwrite,
                                                       Precondition?      Precondition,
                                                       String?            Sha256,
-                                                      CancellationToken  CancellationToken = default)
+                                                      DateTimeOffset?    LastModified       = null,
+                                                      CancellationToken  CancellationToken  = default)
         {
 
-            var entry = await view.CommitAsync(File, storage, staged, Overwrite, Precondition, Sha256, CancellationToken).ConfigureAwait(false);
+            var entry = await view.CommitAsync(File, storage, staged, Overwrite, Precondition, Sha256, LastModified, CancellationToken).ConfigureAwait(false);
 
             Committed = true;
 

@@ -14,9 +14,10 @@ repository as a submodule beside Hermod and Styx.
 > — signing in, listing, downloading with ranges, streamed uploads, folders,
 > removing and moving — a file browser on it, an SSH server for the
 > administrators' command line, links for people without a login,
-> WebDAV with locks, and SFTP are there and tested. Sync is the next
-> phase. Clients for Windows, macOS and Linux are planned as sister
-> projects.
+> WebDAV with locks, SFTP, the basics of sync, servers that replicate among
+> themselves, and the library of the sync clients — `MimirSyncClient` — are
+> there and tested. The clients for Windows, macOS and Linux that use it are
+> next.
 
 ## What is where
 
@@ -32,8 +33,9 @@ repository as a submodule beside Hermod and Styx.
 | `Mimir/SSH/` | `MimirSshServer`: Hermod's SSH server, public keys only, with `SshKeys` — one OpenSSH authorized_keys file per login — and `MimirSftpFileSystem`, the virtual file system over SFTP. See below |
 | `Mimir/Replication/` | `Replicator`: two or more servers that keep their files and logins alike — `ReplicationLog` (the journal of everything replicated, with a `VersionVector` per file), `Peers` (the other servers, in `peers.json`). See below |
 | `Mimir/Server/` | `MimirServer`: Hermod's HTTP server, the API under `/api` (sessions in `MimirServer.Session.cs`, files in `MimirServer.Files.cs`, links in `MimirServer.Shares.cs`), WebDAV under `/dav` (`MimirServer.WebDAV.cs`), and the frontend as a single-page application with a strict CSP; `SessionStore`, `LoginThrottle`, and `FileHTTP` for ranges and preconditions |
+| `MimirSyncClient/` | the library of the sync clients — a project of its own, which needs nothing of the server: `SyncFolder` keeps a folder alike with one on the servers, `ServerPool` goes to the next server where one is down, `MimirApi` is the HTTP API it uses. See below |
 | `Frontend/` | the web frontend: TypeScript, SCSS, webpack — no framework. Built by `Mimir.csproj` and embedded into the assembly. See below |
-| `MimirTests/` | NUnit tests of all of the above |
+| `MimirTests/` | NUnit tests of all of the above — the sync client's with two servers that replicate, one of which goes down |
 
 ## The rules of the virtual file system
 
@@ -64,11 +66,12 @@ file system as the login sees it, each segment percent-encoded on its own.
 | `GET session` / `DELETE session` | who is signed in, with its `"quota"` / signing out |
 | `GET list/{path}` | the entry, and for a directory what is in it; `?hashes` with the SHA-256 of every file |
 | `GET`, `HEAD files/{path}` | a file: one byte range with `Range`, `304` with `If-None-Match` or `If-Modified-Since`, `412` with `If-Match`; `?download` to save rather than show |
-| `PUT files/{path}` | upload, streamed to the disk and put in place once complete; `If-None-Match: *` only where nothing is, `If-Match` only over that version, `If-Unmodified-Since` only over a file not changed since — `412` otherwise; `Repr-Digest` is checked |
+| `PUT files/{path}` | upload, streamed to the disk and put in place once complete; `If-None-Match: *` only where nothing is, `If-Match` only over that version, `If-Unmodified-Since` only over a file not changed since — `412` otherwise; `Repr-Digest` is checked; `Mimir-Modified: 2026-12-14T08:00:00.1234567Z` gives it that time of change |
 | `DELETE files/{path}` | a file or an empty directory; `?recursive` for one that is not; `If-Match`, `If-Unmodified-Since` |
 | `POST folders/{path}` | a new directory |
 | `POST move` `{"from", "to", "overwrite"}` | rename or move, within one mount; `If-Match`, `If-Unmodified-Since` about `from` |
 | `GET changes`, `GET changes/stream` | what changed — see [Sync](#sync) |
+| `GET sync`, `GET sync/state/{path}`, `GET sync/servers` | the feed of the sync clients — see [The sync clients](#the-sync-clients) |
 | `POST uploads`, `HEAD`, `GET`, `PATCH`, `DELETE uploads/{id}` | uploads in pieces — see [Sync](#sync) |
 
 A listing is `{"path": "/photos", "entry": {...}, "entries": [{...}, ...]}`,
@@ -148,13 +151,15 @@ The changes are kept in memory, the last 10,000. A cursor of before the
 restart of the server, or too old, is `410` `CursorExpired`, the cursor to go
 on from in `Mimir-Cursor` (and `event: reset` on the stream): list everything
 again, then go on from there. Changes made on the disk behind Mimir's back
-are not in the journal; a client compares from time to time.
+are not in the journal; a client compares from time to time. The sync
+clients use [their own feed](#the-sync-clients), which knows them, outlives a
+restart, and goes on on another server.
 
 **Uploads in pieces.** For what is too big for one request:
 
 | Request | What it does |
 |---------|--------------|
-| `POST uploads` `{"path", "length", "sha256"}` | begins one — `length` and `sha256` may be `null`; `If-Match`, `If-None-Match`, `If-Unmodified-Since` are about the file it replaces — `201`, `Location: /api/v1/uploads/{id}` |
+| `POST uploads` `{"path", "length", "sha256", "modified"}` | begins one — `length`, `sha256` and `modified`, the time of change it is to have, may be `null`; `If-Match`, `If-None-Match`, `If-Unmodified-Since` are about the file it replaces — `201`, `Location: /api/v1/uploads/{id}` |
 | `HEAD`, `GET uploads/{id}` | how far it got: `Upload-Offset`, `Upload-Length` |
 | `PATCH uploads/{id}` | the next piece, `Upload-Offset` where it begins; `Upload-Complete: ?1` with the last one, after which it becomes the file and the answer is its entry |
 | `DELETE uploads/{id}` | gives it up |
@@ -232,6 +237,66 @@ start. A copy of the configuration directory on another machine would make two
 servers one: remove `node.json` there, or the whole `replication/`, for a new
 id. A journal that is lost makes a new id as well — its numbers are known to
 the peers already.
+
+## The sync clients
+
+A folder on a computer kept alike with a folder on the servers — and kept
+alike with whichever server is up. The library is `MimirSyncClient`, a
+project of its own that needs nothing of the server; the programs for
+Windows, macOS and Linux build on it.
+
+**The feed.** `GET /api/v1/sync?since={cursor}&path=/home&wait=30` gives the
+state of what a login sees, from the journal of the replication — which
+outlives a restart and is had on every server alike, with changes made
+behind Mimir's back found by its scan:
+
+```json
+{"node": "3f9a0c12d4e5b6a7", "cursor": "3f9a0c12d4e5b6a7.118.5c1e9a20", "reset": false, "more": false,
+ "places": [{"path": "/home", "canWrite": true}, {"path": "/team", "canWrite": false}],
+ "states": [
+  {"path": "/home/a.txt", "type": "file", "deleted": false, "version": {"3f9a0c12d4e5b6a7": 118},
+   "modified": "2026-12-14T08:00:00.1234567Z", "size": 5, "etag": "\"...\"", "sha256": "..."},
+  {"path": "/home/old.txt", "type": "file", "deleted": true, "version": {"3f9a0c12d4e5b6a7": 117, "9b8a...": 4}}]}
+```
+
+A cursor is the server's own: its id, how far its journal was read, and
+what the login saw then. Without one — or with one of another server, or of
+this one when the login sees other mounts now — the feed begins anew with
+the state of everything, and `"reset": true`. `GET sync/state/{path}` gives
+the state of one file at once; `GET sync/servers` the servers that keep
+alike with this one, with the SHA-256 of a certificate of their own — the
+URLs of `peers.json`, which clients have to be able to reach, too.
+
+**The client.** `SyncFolder` keeps the base of every file — what both sides
+last agreed on — in `.mimir-sync/state.json` inside the folder, a name the
+servers never take, and tells by it which side changed. A file goes up with
+its SHA-256, which the server checks, and its time of change, which it
+keeps; it comes down into a file of its own first, is checked, and takes the
+place only where the one there is still as it was. A move here is a move
+there. A file changed on both sides keeps the servers' version; the one here
+becomes `report.sync-conflict-20261214-080000-a1b2c3d4.txt` — its time of
+change and the client's id — and goes up as well. A change wins over a
+removal. A folder that is not there — a disk not plugged in — is not taken
+for everything removed. Names the computer cannot have, links, and what
+operating systems and office programs leave beside the files
+(`desktop.ini`, `.DS_Store`, `~$report.docx`, ...) are not synced.
+
+**Another server.** `ServerPool` holds the servers, the preferred first,
+and learns the others from `GET sync/servers`. A request goes to the first
+that is up; one that cannot be reached is passed over for a while, a little
+longer every time, and then asked first again. The client keeps a cursor for
+every server: one it talked to before goes on from where it was; one it
+never did gives the state of everything once, and files that are alike are
+recognised by their SHA-256 — nothing is loaded again. A change a server
+took and was gone with before it handed it on — the client knows, for the
+servers' feed has not shown it back yet — is sent once more to the next one.
+
+```csharp
+using var servers = new ServerPool([ new SyncServer(new Uri("https://files.example.org/")) ], login, password);
+await using var folder = new SyncFolder(new MimirApi(servers), @"C:\Users\alice\Mimir", "/home");
+folder.Logged += (level, message) => Console.WriteLine($"{level}: {message}");
+await folder.RunAsync(cancellationToken);   // or SyncAsync() for one pass
+```
 
 ## Links for people without a login
 

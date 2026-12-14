@@ -47,6 +47,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     public sealed class SshKeys
     {
 
+        #region Data
+
+        /// <summary>
+        /// One at a time at the files: the replication reads them in the
+        /// background, and Windows refuses to write a file that is being read.
+        /// </summary>
+        private readonly Lock padlock = new();
+
+        #endregion
+
         #region Properties
 
         /// <summary>
@@ -119,7 +129,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             try
             {
-                return AuthorizedKeysFile.Parse(File.ReadAllText(file));
+                lock (padlock)
+                    return File.Exists(file)
+                               ? AuthorizedKeysFile.Parse(File.ReadAllText(file))
+                               : [];
             }
             catch
             {
@@ -203,7 +216,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             {
 
                 System.IO.Directory.CreateDirectory(Directory);
-                File.AppendAllLines(FileOf(Login)!, write);
+
+                lock (padlock)
+                    File.AppendAllLines(FileOf(Login)!, write);
 
                 Raise(Login);
 
@@ -231,16 +246,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 return false;
 
             var wanted   = Fingerprint.StartsWith("SHA256:", StringComparison.Ordinal) ? Fingerprint : $"SHA256:{Fingerprint}";
-            var lines    = File.ReadAllLines(file);
-            var kept     = lines.Where(line => !AuthorizedKeysFile.TryParseLine(line.Trim(), out var entry) ||
-                                               entry is null ||
-                                               SshFingerprint.Sha256(entry.PublicKey.Blob) != wanted).
-                                 ToArray();
 
-            if (kept.Length == lines.Length)
-                return false;
+            lock (padlock)
+            {
 
-            File.WriteAllLines(file, kept);
+                if (!File.Exists(file))
+                    return false;
+
+                var lines    = File.ReadAllLines(file);
+                var kept     = lines.Where(line => !AuthorizedKeysFile.TryParseLine(line.Trim(), out var entry) ||
+                                                   entry is null ||
+                                                   SshFingerprint.Sha256(entry.PublicKey.Blob) != wanted).
+                                     ToArray();
+
+                if (kept.Length == lines.Length)
+                    return false;
+
+                File.WriteAllLines(file, kept);
+
+            }
 
             Raise(Login);
 
@@ -263,7 +287,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var count = Of(Login).Count;
 
-            File.Delete(file);
+            lock (padlock)
+                File.Delete(file);
 
             Raise(Login);
 
@@ -348,10 +373,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// The login's file as it is - for the replication - or null where it has none.
         /// </summary>
         internal String? DocumentOf(String Login)
+        {
 
-            => FileOf(Login) is String file && File.Exists(file)
-                   ? File.ReadAllText(file)
-                   : null;
+            if (FileOf(Login) is not String file)
+                return null;
+
+            lock (padlock)
+                return File.Exists(file)
+                           ? File.ReadAllText(file)
+                           : null;
+
+        }
 
         /// <summary>
         /// The login's file as another server has it now - or, with null, gone.
@@ -363,20 +395,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (FileOf(Login) is not String file)
                 return;
 
-            if (Document is null)
-            {
-                if (File.Exists(file))
-                    File.Delete(file);
-            }
-
-            else
+            lock (padlock)
             {
 
-                System.IO.Directory.CreateDirectory(Directory!);
+                if (Document is null)
+                {
+                    if (File.Exists(file))
+                        File.Delete(file);
+                }
 
-                var temporary = file + ".tmp";
-                File.WriteAllText(temporary, Document);
-                File.Move(temporary, file, overwrite: true);
+                else
+                {
+
+                    System.IO.Directory.CreateDirectory(Directory!);
+
+                    var temporary = file + ".tmp";
+                    File.WriteAllText(temporary, Document);
+                    File.Move(temporary, file, overwrite: true);
+
+                }
 
             }
 

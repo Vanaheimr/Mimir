@@ -9,5 +9,6 @@
     <File Path="Frontend/webpack.config.js" />
   </Folder>
   <Project Path="Mimir/Mimir.csproj" />
+  <Project Path="MimirSyncClient/MimirSyncClient.csproj" />
   <Project Path="MimirTests/MimirTests.csproj" />
 </Solution>

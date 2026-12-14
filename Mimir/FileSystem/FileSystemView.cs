@@ -296,6 +296,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                         CancellationToken
                                                     )).ConfigureAwait(false);
 
+                // Still behind the gate: nobody sees the file with another time.
+                if (Conditions.LastModified is DateTimeOffset lastModified)
+                    written = await Shown(stored, () => stored.Storage.SetLastModifiedAsync(stored.Inside, lastModified, CancellationToken)).ConfigureAwait(false);
+
             }
             finally
             {
@@ -357,6 +361,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                         Boolean            Overwrite,
                                                         Precondition?      Precondition,
                                                         String?            Sha256,
+                                                        DateTimeOffset?    LastModified,
                                                         CancellationToken  CancellationToken)
         {
 
@@ -379,6 +384,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             await RequireRoom(stored, File, Staged.Content.Length - replaced, CancellationToken).ConfigureAwait(false);
 
             var entry = await Shown(stored, () => Staged.CommitAsync(Overwrite, CancellationToken)).ConfigureAwait(false);
+
+            if (LastModified is DateTimeOffset lastModified)
+                entry = await Shown(stored, () => stored.Storage.SetLastModifiedAsync(stored.Inside, lastModified, CancellationToken)).ConfigureAwait(false);
 
             fileSystem.Hashes.Remember(stored.Storage, stored.Inside, entry, Sha256);
 
@@ -897,6 +905,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             => [ (fileSystem.HomeOf(Account.Login), home, Access.Write, FileEntryKind.Home),
                  .. Visible(Account).Select(visible => (fileSystem.StorageOf(visible.Mount), visible.Mount.Path, visible.Access, FileEntryKind.Mount)) ];
+
+        /// <summary>
+        /// Where this login sees its storages, as it is now: its private
+        /// directory, and the mounts it may read - for the sync feed.
+        /// </summary>
+        internal (IStorage Storage, VirtualPath ShownAt, Access Access)[] SyncPlaces()
+
+            => fileSystem.Accounts.Find(Account.Login) is Account account
+                   ? [ .. Places(account).Select(place => (place.Storage, place.ShownAt, place.Access)) ]
+                   : [];
 
         /// <summary>
         /// One change of the journal, as this login sees it: once for every

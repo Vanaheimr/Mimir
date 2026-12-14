@@ -311,6 +311,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             MapFiles  (api);
             MapShares (api);
             MapSync   (api);
+            MapFeed   (api);
             MapReplication(api);
 
         }

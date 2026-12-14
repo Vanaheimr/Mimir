@@ -56,6 +56,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public String?        Sha256        { get; init; }
 
+        /// <summary>
+        /// The time of the last change the file is to have, where the writer
+        /// says - a sync client gives the one the file has on its side.
+        /// </summary>
+        public DateTimeOffset? LastModified { get; init; }
+
     }
 
 

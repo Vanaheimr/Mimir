@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The library of Mimir's sync clients: a folder on a computer kept alike
+    with a folder on the servers, going to another server when its own is
+    down. It needs nothing of the server - no Hermod, no Styx - so that the
+    clients for Windows, macOS and Linux carry nothing they do not use.
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Features>$(Features);runtime-async=on</Features>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <RootNamespace>org.GraphDefined.Vanaheimr.Mimir.SyncClient</RootNamespace>
+    <AssemblyName>org.GraphDefined.Vanaheimr.Mimir.SyncClient</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="org.GraphDefined.Vanaheimr.Mimir.Tests" />
+  </ItemGroup>
+
+</Project>

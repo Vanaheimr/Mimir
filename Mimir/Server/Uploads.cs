@@ -53,6 +53,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public String?        Sha256        { get; }
         public Precondition?  Precondition  { get; }
         public Boolean        Overwrite     { get; }
+        public DateTimeOffset? Modified     { get; }
 
         /// <summary>
         /// One piece at a time.
@@ -87,9 +88,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                       String?        Sha256,
                       Precondition?  Precondition,
                       Boolean        Overwrite,
+                      DateTimeOffset? Modified,
                       TimeSpan       Idle,
                       TimeProvider   Clock)
         {
+
+            this.Modified      = Modified;
 
             this.Id            = Id;
             this.Login         = Login;
@@ -212,11 +216,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                           Int64?         Length,
                           String?        Sha256,
                           Precondition?  Precondition,
-                          Boolean        Overwrite)
+                          Boolean        Overwrite,
+                          DateTimeOffset? Modified = null)
         {
 
             var upload = new Upload(Base64Url(RandomNumberGenerator.GetBytes(18)),
-                                    Login, Path, Staged, Length, Sha256, Precondition, Overwrite,
+                                    Login, Path, Staged, Length, Sha256, Precondition, Overwrite, Modified,
                                     idle, clock);
 
             uploads[upload.Id] = upload;

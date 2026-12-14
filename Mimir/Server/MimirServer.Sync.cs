@@ -305,6 +305,14 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var pathText    = (json?["path"]   as JValue)?.Value as String;
             var lengthJSON  = json?["length"] as JValue;
             var sha256      = ((json?["sha256"] as JValue)?.Value as String)?.Trim().ToLowerInvariant();
+            var modifiedJSON = json?["modified"] as JValue;
+            var modified    = modifiedJSON?.Value switch {
+                                  null              => (DateTimeOffset?) null,
+                                  DateTime time     => new DateTimeOffset(DateTime.SpecifyKind(time, time.Kind == DateTimeKind.Unspecified ? DateTimeKind.Utc : time.Kind)),
+                                  DateTimeOffset at => at,
+                                  String text when ParseModified(text) is DateTimeOffset at => at,
+                                  _                 => DateTimeOffset.MinValue
+                              };
 
             Int64? length   = lengthJSON?.Value switch {
                                   null                  => null,
@@ -312,8 +320,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                   _                     => -1
                               };
 
-            if (pathText is null || length == -1 || (sha256 is not null && (sha256.Length != 64 || !sha256.All(Char.IsAsciiHexDigitLower))))
-                return Error(Request, HTTPStatusCode.BadRequest, "BadRequest", "Begin an upload with {\"path\": \"/...\", \"length\": bytes or null, \"sha256\": \"64 hex digits\" or null}.");
+            if (pathText is null || length == -1 || (sha256 is not null && (sha256.Length != 64 || !sha256.All(Char.IsAsciiHexDigitLower))) || modified == DateTimeOffset.MinValue)
+                return Error(Request, HTTPStatusCode.BadRequest, "BadRequest", "Begin an upload with {\"path\": \"/...\", \"length\": bytes or null, \"sha256\": \"64 hex digits\" or null, \"modified\": an ISO 8601 time or null}.");
 
             var path         = VirtualPath.Parse(pathText);
             var view         = FileSystem.For(Who.Account);
@@ -344,7 +352,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 throw;
             }
 
-            var upload       = Uploads.Add(Who.Account.Login, path, staged, length, sha256, precondition, overwrite);
+            var upload       = Uploads.Add(Who.Account.Login, path, staged, length, sha256, precondition, overwrite, modified);
 
             Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' began an upload of {path}{(length is Int64 l ? $" ({l} bytes)" : "")}.");
 
@@ -557,7 +565,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             try
             {
-                written = await Upload.Staged.CommitAsync(Upload.Overwrite, Upload.Precondition, sha256, Request.CancellationToken).ConfigureAwait(false);
+                written = await Upload.Staged.CommitAsync(Upload.Overwrite, Upload.Precondition, sha256, Upload.Modified, Request.CancellationToken).ConfigureAwait(false);
             }
             catch (VirtualFileSystemException e)
             {
@@ -681,6 +689,27 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             Response.CacheControl = "no-store";
 
         }
+
+        #endregion
+
+        #region (private static) ParseModified(Text)
+
+        /// <summary>
+        /// A time of change as a sync client gives it - ISO 8601, with as many
+        /// digits of the second as it has: "2026-12-14T08:00:00.1234567Z" -
+        /// or null where it is none.
+        /// </summary>
+        internal static DateTimeOffset? ParseModified(String? Text)
+
+            => Text is not null &&
+               DateTimeOffset.TryParseExact(Text.Trim(),
+                                            ["yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK"],
+                                            CultureInfo.InvariantCulture,
+                                            DateTimeStyles.AssumeUniversal,
+                                            out var time) &&
+               time.Year is >= 1980 and <= 9999
+                   ? time
+                   : null;
 
         #endregion
 

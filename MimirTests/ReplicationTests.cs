@@ -41,7 +41,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         #region (class) Node
 
-        private sealed class Node : IAsyncDisposable
+        internal sealed class Node : IAsyncDisposable
         {
 
             public required String             Name;

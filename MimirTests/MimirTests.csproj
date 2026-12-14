@@ -24,6 +24,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Mimir\Mimir.csproj" />
+    <ProjectReference Include="..\MimirSyncClient\MimirSyncClient.csproj" />
   </ItemGroup>
 
 </Project>

@@ -497,7 +497,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// The root of the given name on this server, or null where it has none:
         /// a mount it does not have.
         /// </summary>
-        private ReplicaRoot? Resolve(String Name)
+        internal ReplicaRoot? Resolve(String Name)
         {
 
             if (Name.StartsWith("home/", StringComparison.Ordinal))
@@ -522,7 +522,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// the one whose directory is the deepest - a private directory before
         /// a mount of the directory of all of them.
         /// </summary>
-        private (ReplicaRoot Root, VirtualPath Path)? Owner(IStorage     Storage,
+        internal (ReplicaRoot Root, VirtualPath Path)? Owner(IStorage     Storage,
                                                             VirtualPath  Inside)
         {
 

@@ -330,6 +330,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (!FileHTTP.TryParseReprDigest(Request.GetHeaderField("Repr-Digest"), out var sha256))
                 return Error(Request, HTTPStatusCode.BadRequest, "BadRequest", "Repr-Digest is sha-256=:...: with the 32 bytes of the SHA-256 in Base64 (RFC 9530).");
 
+            var modifiedText = Request.GetHeaderField("Mimir-Modified");
+            var modified     = ParseModified(modifiedText);
+
+            if (modifiedText is not null && modified is null)
+                return Error(Request, HTTPStatusCode.BadRequest, "BadRequest", "Mimir-Modified is the time of the last change the file is to have, in ISO 8601: 2026-12-14T08:00:00.1234567Z.");
+
             FileEntry written;
 
             try
@@ -343,7 +349,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                     Overwrite     = overwrite,
                                                     Precondition  = PreconditionOf(Request, path.ToString()),
                                                     Length        = (Int64?) Request.ContentLength,
-                                                    Sha256        = sha256
+                                                    Sha256        = sha256,
+                                                    LastModified  = modified
                                                 },
                                                 Request.CancellationToken).ConfigureAwait(false);
             }
