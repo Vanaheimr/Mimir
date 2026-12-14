@@ -562,6 +562,39 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
 
         #endregion
 
+        #region EnsureFolderAsync(Path, CancellationToken)
+
+        /// <summary>
+        /// A directory and those above it, made where they are not there - as
+        /// a directory here is: true where one was made. Throws a
+        /// <see cref="MimirApiException"/> where the server refuses, and where a
+        /// file is at the path.
+        /// </summary>
+        public async Task<Boolean> EnsureFolderAsync(String             Path,
+                                                     CancellationToken  CancellationToken = default)
+        {
+
+            var made  = false;
+            var last  = false;
+            var path  = "";
+
+            foreach (var segment in Path.Split('/', StringSplitOptions.RemoveEmptyEntries))
+            {
+                path  += "/" + segment;
+                last   = await CreateFolderAsync(path, CancellationToken).ConfigureAwait(false);
+                made  |= last;
+            }
+
+            if (!last && path.Length > 0 &&
+                (await GetStateAsync(path, CancellationToken).ConfigureAwait(false)).State is { IsDirectory: false, Deleted: false })
+                throw new MimirApiException(HttpStatusCode.Conflict, "AlreadyExists", $"There is a file at '{path}', not a directory.");
+
+            return made;
+
+        }
+
+        #endregion
+
         #region DeleteAsync(Path, IfMatch, CancellationToken)
 
         /// <summary>

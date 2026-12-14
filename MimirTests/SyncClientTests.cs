@@ -498,6 +498,45 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
+        public async Task Sync_APathThatIsNotThere_IsMadeThere_AndWhatIsHereGoesInto()
+        {
+
+            var (folder, _, local) = Client("laptop", [ a ], Remote: "/home/new/deeper");
+
+            WriteLocal(local, "a.txt", "mine");
+
+            var report = await folder.SyncAsync();
+
+            Assert.That(report.Problems,                          Is.Zero);
+            Assert.That(report.Uploaded,                          Is.EqualTo(1));
+            Assert.That(await Read(a, "/home/new/deeper/a.txt"),  Is.EqualTo("mine"));
+
+        }
+
+        [Test]
+        public async Task Sync_APathThatCannotBeMadeThere_SaysSo_AndTriesNothingElse()
+        {
+
+            var (folder, _, local) = Client("laptop", [ a ], Remote: "/nowhere/photos");
+
+            WriteLocal(local, "a.txt", "mine");
+
+            Assert.That(async () => await folder.SyncAsync(),
+                        Throws.InstanceOf<MimirApiException>().With.Message.Contains("/nowhere/photos is not there on"));
+
+            // A file at the path: no directory to go into either.
+            await Write(a, "/home/file", "a file");
+
+            var (onAFile, _, _) = Client("desk", [ a ], Remote: "/home/file");
+
+            Assert.That(async () => await onAFile.SyncAsync(),
+                        Throws.InstanceOf<MimirApiException>().With.Message.Contains("There is a file at '/home/file'"));
+
+            Assert.That(await Read(a, "/home/file"), Is.EqualTo("a file"));
+
+        }
+
+        [Test]
         public async Task Sync_AMoveHere_IsAMoveThere()
         {
 

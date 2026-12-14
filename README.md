@@ -260,7 +260,8 @@ changed on both: the later change wins, without a copy. What was there before
 a server replicated — what its first scan finds — gives way to every change,
 and of two such states the one of the server that began first wins: a new
 server that joins takes the logins of the others, the first login it made up
-for itself included.
+for itself included. Nothing of a peer is applied before that first scan, so
+that what a server had is not taken for a change made since.
 
 **The peers.** `peers.json` — beside `users.json`, and as secret as it — has
 for every peer its name, URL, the secret both share, and, for a self-signed

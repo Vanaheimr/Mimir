@@ -522,6 +522,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
+        public async Task AServerThatAsksBeforeItsFirstScan_KeepsWhatItHadFirst()
+        {
+
+            // c founded first, d later: each with its own carol, as two
+            // servers each with a first login made up on their first start.
+            await using var c = await Node.Start("c", root, Seed: accounts => accounts.Add("carol", "c-made-this-one"));
+            await Task.Delay(50);
+            await using var d = await Node.Start("d", root, Seed: accounts => accounts.Add("carol", "d-made-this-one"));
+
+            Pair(c, d);
+
+            await c.Replicator.ScanAsync();
+
+            // d, which joins, asks c before it ever looked at what it has: its
+            // carol is what it had first, not a change made since.
+            await d.Replicator.SyncAsync();
+            await c.Replicator.SyncAsync();
+            await d.Replicator.SyncAsync();
+
+            Assert.That(c.Accounts.Authenticate("carol", "c-made-this-one"), Is.Not.Null, "c keeps its carol");
+            Assert.That(d.Accounts.Authenticate("carol", "c-made-this-one"), Is.Not.Null, "and d takes it: c was first");
+            Assert.That(c.Accounts.Authenticate("carol", "d-made-this-one"), Is.Null);
+            Assert.That(d.Accounts.Authenticate("carol", "d-made-this-one"), Is.Null);
+
+        }
+
+        [Test]
         public async Task SSHKeys_Replicate()
         {
 

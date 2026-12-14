@@ -153,6 +153,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private readonly SshKeys                        sshKeys;
 
         /// <summary>
+        /// Done once the first scan since this server started is: what was
+        /// here before it replicated is recorded then, as founding.
+        /// </summary>
+        private readonly TaskCompletionSource           scanned     = new (TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>
         /// The SSH keys of the logins, which this replicates.
         /// </summary>
         public SshKeys Keys
@@ -600,7 +606,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                             item.Done.TrySetResult();
 
                         else if (item.Scan)
-                            await ScanAllAsync(CancellationToken).ConfigureAwait(false);
+                        {
+                            try
+                            {
+                                await ScanAllAsync(CancellationToken).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                scanned.TrySetResult();
+                            }
+                        }
 
                         else if (item.Document is VirtualPath document)
                             await ReconcileDocumentAsync(document, CancellationToken).ConfigureAwait(false);
@@ -1558,6 +1573,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                               Boolean            Wait,
                                               CancellationToken  CancellationToken)
         {
+
+            // Nothing of a peer before this server's first scan: what was here
+            // before it replicated is recorded first, as founding - what a
+            // server it joins has wins over that. Applied before, it would be
+            // taken for what is here, and a login made up here on the first
+            // start win over the one of the servers it joins.
+            if (!scanned.Task.IsCompleted)
+            {
+                if (background)
+                    await scanned.Task.WaitAsync(CancellationToken).ConfigureAwait(false);
+                else
+                    await ScanAsync(CancellationToken).ConfigureAwait(false);
+            }
 
             var peer    = Loop.Peer;
             var cursor  = CursorOf(peer.Name);

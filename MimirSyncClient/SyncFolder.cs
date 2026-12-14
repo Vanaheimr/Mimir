@@ -142,6 +142,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         private readonly Dictionary<String, (Int64 Size, Int64 Ticks)> refused = new (StringComparer.Ordinal);
         private          SyncDatabase?           database;
         private          Boolean                 verifyPending    = true;
+        private          Boolean                 remoteThere;
         private          DateTimeOffset          learnedServers   = DateTimeOffset.MinValue;
         private          FileSystemWatcher?      watcher;
 
@@ -365,6 +366,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                     {
                         verifyPending = false;
                         await VerifyPendingAsync(pass, CancellationToken).ConfigureAwait(false);
+                    }
+
+                    // The path there, made where it is not: what goes there
+                    // needs a directory to go into.
+                    if (!remoteThere)
+                    {
+
+                        try
+                        {
+                            if (await Api.EnsureFolderAsync(RemotePath, CancellationToken).ConfigureAwait(false))
+                                Log(SyncLogLevel.Info, $"{RemotePath} was not there on {Api.Servers.Current}: it was made.");
+                        }
+                        catch (MimirApiException e)
+                        {
+                            throw new MimirApiException(e.Status, e.Error, $"{RemotePath} is not there on {Api.Servers.Current}, and cannot be made: {e.Message}");
+                        }
+
+                        remoteThere = true;
+
                     }
 
                     await PushAsync(pass, CancellationToken).ConfigureAwait(false);
