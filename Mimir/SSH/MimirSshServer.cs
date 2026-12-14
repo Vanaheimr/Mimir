@@ -22,6 +22,7 @@ using System.Collections.Concurrent;
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Hermod.SSH;
 using org.GraphDefined.Vanaheimr.Hermod.SSH.Server;
+using org.GraphDefined.Vanaheimr.Hermod.SSH.SFTP;
 
 #endregion
 
@@ -85,6 +86,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// the group while signed in.
         /// </summary>
         public String                      ShellGroup           { get; init; } = MimirSshServer.DefaultShellGroup;
+
+        /// <summary>
+        /// Whether every login with a key gets the virtual file system over
+        /// SFTP - the default. Without, only the logins of the
+        /// <see cref="ShellGroup"/> may sign in at all.
+        /// </summary>
+        public Boolean                     Sftp                 { get; init; } = true;
 
         /// <summary>
         /// Where it says what it does.
@@ -155,7 +163,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public String?         Key            { get; }
 
         /// <summary>
-        /// What it is: "shell" for the command line.
+        /// What it is: "shell" for the command line, "sftp" for the files.
         /// </summary>
         public String          Kind           { get; }
 
@@ -239,21 +247,23 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
     /// <summary>
     /// A running Mimir SSH server: the logins of the virtual file system, with
-    /// their keys, and what they get once signed in - for now the shell
-    /// handler, the server's command line, for the administrators.
+    /// their keys, and what they get once signed in - the virtual file system
+    /// over SFTP, and the server's command line for the administrators.
     /// </summary>
     /// <remarks>
     /// <para>
     /// Hermod's SSH server, public keys only. There is never a shell of the
     /// machine, never a command of the client's choosing (exec), never a
-    /// tunnel. A login outside the <see cref="MimirSshServerOptions.ShellGroup"/>
-    /// signs in to nothing and is turned away right after it signed in.
+    /// tunnel. Every login with a key gets its view of the virtual file
+    /// system over SFTP (<see cref="MimirSftpFileSystem"/>); only the logins of
+    /// the <see cref="MimirSshServerOptions.ShellGroup"/> get the shell.
     /// </para>
     /// <para>
     /// What let a login in is asked again whenever the login or its keys change
     /// through <see cref="Accounts"/> or <see cref="SshKeys"/>: a removed
-    /// login, one taken out of the group, a key taken away end the sessions it
-    /// has open at once - and every new shell asks again before it begins.
+    /// login, a key taken away - and for the shell, a login taken out of the
+    /// group - end the sessions it has open at once; and every new session
+    /// asks again before it begins.
     /// </para>
     /// </remarks>
     public sealed class MimirSshServer : IAsyncDisposable
@@ -339,6 +349,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                  Authenticator        = new Authenticator(Options),
                                  AuthorizeSession     = server.AuthorizeSession,
                                  ShellHandler         = Options.ShellHandler is not null ? server.ServeShellAsync : null,
+                                 SftpSessions         = Options.Sftp ? server.OpenSftpAsync : null,
                                  AuditSink            = new DelegateAuditSink(server.Audited),
                                  ShutdownGracePeriod  = Options.ShutdownGracePeriod,
                                  Limits               = Options.Limits
@@ -360,15 +371,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             Options.FileSystem.Accounts.Changed += server.LoginChanged;
             Options.Keys.Changed                += server.LoginChanged;
 
-            var withKeys = Options.Keys.LoginsWithKeys().
-                                        Where (login => Options.FileSystem.Accounts.Find(login)?.IsIn(Options.ShellGroup) == true).
-                                        ToArray();
+            var withKeys  = Options.Keys.LoginsWithKeys().
+                                         Where (login => Options.FileSystem.Accounts.Find(login) is not null).
+                                         ToArray();
+
+            var admins    = withKeys.Where(login => Options.FileSystem.Accounts.Find(login)?.IsIn(Options.ShellGroup) == true).
+                                     ToArray();
 
             Options.Logger.Log(LogLevel.Info,
                                $"SSH on port {server.Port}, host key {server.HostKey}; " +
-                               (withKeys.Length == 0
-                                    ? $"no login of @{Options.ShellGroup} has a key yet, so nobody can sign in."
-                                    : $"{withKeys.Length} login(s) of @{Options.ShellGroup} can sign in with a key: {String.Join(", ", withKeys)}."));
+                               (Options.Sftp
+                                    ? withKeys.Length == 0
+                                          ? "no login has a key yet, so nobody can sign in."
+                                          : $"{withKeys.Length} login(s) can sign in with a key, for SFTP: {String.Join(", ", withKeys)}; " +
+                                            (admins.Length == 0
+                                                 ? $"none of them is in @{Options.ShellGroup}, for the command line."
+                                                 : $"{admins.Length} of them in @{Options.ShellGroup}, for the command line: {String.Join(", ", admins)}.")
+                                    : admins.Length == 0
+                                          ? $"no login of @{Options.ShellGroup} has a key yet, so nobody can sign in."
+                                          : $"{admins.Length} login(s) of @{Options.ShellGroup} can sign in with a key: {String.Join(", ", admins)}."));
 
             return server;
 
@@ -419,30 +440,30 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         /// <summary>
         /// Right after the sign-in: a login that is one still, and gets
-        /// something here - for now, the command line.
+        /// something here - the files over SFTP, or the command line.
         /// </summary>
         private ValueTask<String?> AuthorizeSession(SshSessionInfo     Session,
                                                     CancellationToken  CancellationToken)
 
-            => ValueTask.FromResult(WhyNot(Session.Username.ToString(), Session.Method, Session.PublicKeyBlob));
+            => ValueTask.FromResult(Options.Sftp
+                                        ? WhyNotSignedIn(Session.Username.ToString(), Session.Method, Session.PublicKeyBlob)
+                                        : WhyNotShell   (Session.Username.ToString(), Session.Method, Session.PublicKeyBlob));
 
         #endregion
 
-        #region (private) WhyNot(Login, Method, PublicKeyBlob)
+        #region (private) WhyNotSignedIn(Login, Method, PublicKeyBlob) / WhyNotShell(...) / WhyNot(Session)
 
         /// <summary>
-        /// Why the login may not have a shell now - null where it may.
+        /// Why the login may not be signed in now - null where it may: it is a
+        /// login still, and the key it signed in with one of its keys.
         /// </summary>
-        private String? WhyNot(String   Login,
-                               String   Method,
-                               Byte[]?  PublicKeyBlob)
+        private String? WhyNotSignedIn(String   Login,
+                                       String   Method,
+                                       Byte[]?  PublicKeyBlob)
         {
 
-            if (Options.FileSystem.Accounts.Find(Login) is not Account account)
+            if (Options.FileSystem.Accounts.Find(Login) is null)
                 return $"there is no login '{Login}'";
-
-            if (Options.ShellHandler is null || !account.IsIn(Options.ShellGroup))
-                return $"'{Login}' is not in @{Options.ShellGroup}, and only the command line is served";
 
             if (Method == "publickey" && (PublicKeyBlob is null || Options.Keys.Find(Login, PublicKeyBlob) is null))
                 return $"the key '{Login}' signed in with is no key of its any more";
@@ -450,6 +471,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             return null;
 
         }
+
+        /// <summary>
+        /// Why the login may not have a shell now - null where it may.
+        /// </summary>
+        private String? WhyNotShell(String   Login,
+                                    String   Method,
+                                    Byte[]?  PublicKeyBlob)
+        {
+
+            if (WhyNotSignedIn(Login, Method, PublicKeyBlob) is String reason)
+                return reason;
+
+            if (Options.ShellHandler is null || Options.FileSystem.Accounts.Find(Login)?.IsIn(Options.ShellGroup) != true)
+                return $"'{Login}' is not in @{Options.ShellGroup}, whose logins alone get the command line";
+
+            return null;
+
+        }
+
+        /// <summary>
+        /// Why the session may not go on - null where it may.
+        /// </summary>
+        private String? WhyNot(MimirSshSession Session)
+
+            => Session.Kind == "shell"
+                   ? WhyNotShell   (Session.Login, Session.Method, Session.PublicKeyBlob)
+                   : WhyNotSignedIn(Session.Login, Session.Method, Session.PublicKeyBlob);
 
         #endregion
 
@@ -464,7 +512,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             foreach (var session in sessions.Values.Where(session => session.Login == Login))
             {
-                if (WhyNot(session.Login, session.Method, session.PublicKeyBlob) is String reason &&
+                if (WhyNot(session) is String reason &&
                     session.End(reason))
                 {
                     Options.Logger.Log(LogLevel.Info, $"Ended the SSH session {session.Id} of '{session.Login}' from {session.From}: {reason}.");
@@ -483,7 +531,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var info = Context.Session;
 
-            if (WhyNot(info.Username.ToString(), info.Method, info.PublicKeyBlob) is String reason)
+            if (WhyNotShell(info.Username.ToString(), info.Method, info.PublicKeyBlob) is String reason)
             {
                 await Context.WriteAsync($"Not permitted: {reason}.\r\n", CancellationToken).ConfigureAwait(false);
                 return 1;
@@ -503,6 +551,43 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             {
                 sessions.TryRemove(session.Id, out _);
             }
+
+        }
+
+        #endregion
+
+        #region (private) OpenSftpAsync(Info, CancellationToken)
+
+        /// <summary>
+        /// The <c>sftp</c> subsystem: the login's view of the virtual file
+        /// system, as a session of its own - listed, and ended, as the shells
+        /// are.
+        /// </summary>
+        private ValueTask<SftpSessionOptions?> OpenSftpAsync(SshSessionInfo     Info,
+                                                             CancellationToken  CancellationToken)
+        {
+
+            var login = Info.Username.ToString();
+
+            if (WhyNotSignedIn(login, Info.Method, Info.PublicKeyBlob) is String reason)
+            {
+                Options.Logger.Log(LogLevel.Info, $"Refused SFTP to '{login}': {reason}.");
+                return ValueTask.FromResult<SftpSessionOptions?>(null);
+            }
+
+            var session = new MimirSshSession(Interlocked.Increment(ref lastId), Info, "sftp");
+
+            sessions[session.Id] = session;
+
+            Options.Logger.Log(LogLevel.Debug, $"'{login}' opened SFTP session {session.Id} from {session.From}.");
+
+            return ValueTask.FromResult<SftpSessionOptions?>(
+                       new SftpSessionOptions(new MimirSftpFileSystem(Options.FileSystem,
+                                                                      login,
+                                                                      Options.Logger,
+                                                                      () => sessions.TryRemove(session.Id, out _))) {
+                           Ends = session.Ending
+                       });
 
         }
 

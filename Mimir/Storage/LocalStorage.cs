@@ -424,6 +424,179 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
+        #region StageAsync          (File, KeepContent, ...)
+
+        /// <inheritdoc/>
+        public async ValueTask<IStagedFile> StageAsync(VirtualPath        File,
+                                                       Boolean            KeepContent,
+                                                       CancellationToken  CancellationToken = default)
+        {
+
+            String? temporary = null;
+
+            try
+            {
+
+                if (File.IsRoot)
+                    throw Error(VirtualFileSystemError.IsADirectory, "The root is a directory, not a file.");
+
+                var target  = Physical(File);
+                var parent  = Path.GetDirectoryName(target)!;
+
+                if (!Directory.Exists(parent))
+                    throw System.IO.File.Exists(parent)
+                              ? Error(VirtualFileSystemError.NotADirectory, "'{0}' is a file, not a directory.", File.Parent)
+                              : VirtualFileSystemException.NoDirectory(File.Parent, $"write '{File.Name}' into");
+
+                if (Directory.Exists(target))
+                    throw Error(VirtualFileSystemError.IsADirectory, "'{0}' is a directory, not a file.", File);
+
+                // Next to the file, as WriteAsync writes it: the commit is a
+                // rename on the same disk.
+                temporary = Path.Join(parent, $"{VirtualPath.ReservedPrefix}{Guid.NewGuid():N}.part");
+
+                var content = new FileStream(temporary,
+                                             FileMode.CreateNew,
+                                             FileAccess.ReadWrite,
+                                             FileShare.None,
+                                             bufferSize,
+                                             FileOptions.Asynchronous);
+
+                try
+                {
+
+                    if (KeepContent && System.IO.File.Exists(target))
+                    {
+
+                        await using var existing = new FileStream(target,
+                                                                  FileMode.Open,
+                                                                  FileAccess.Read,
+                                                                  FileShare.ReadWrite | FileShare.Delete,
+                                                                  bufferSize,
+                                                                  FileOptions.Asynchronous | FileOptions.SequentialScan);
+
+                        await existing.CopyToAsync(content, bufferSize, CancellationToken).ConfigureAwait(false);
+
+                        content.Position = 0;
+
+                    }
+
+                }
+                catch
+                {
+                    await content.DisposeAsync().ConfigureAwait(false);
+                    throw;
+                }
+
+                var staged = new StagedFile(File, target, temporary, content);
+
+                temporary = null;
+
+                return staged;
+
+            }
+            catch (Exception e) when (Translate(File, e) is VirtualFileSystemException translated)
+            {
+                throw translated;
+            }
+            finally
+            {
+                if (temporary is not null)
+                    try { System.IO.File.Delete(temporary); } catch { }
+            }
+
+        }
+
+        #endregion
+
+        #region (private class) StagedFile
+
+        /// <summary>
+        /// A file of Mimir's own next to the one it is to become, renamed over
+        /// it on the commit.
+        /// </summary>
+        private sealed class StagedFile(VirtualPath  File,
+                                        String       Target,
+                                        String       Temporary,
+                                        FileStream   Stream) : IStagedFile
+        {
+
+            private Boolean done;
+
+            public VirtualPath  File     { get; } = File;
+
+            public Stream       Content
+                => Stream;
+
+            public async ValueTask FlushAsync(CancellationToken CancellationToken = default)
+            {
+                await Stream.FlushAsync(CancellationToken).ConfigureAwait(false);
+                Stream.Flush(flushToDisk: true);
+            }
+
+            public async ValueTask<StorageEntry> CommitAsync(Boolean            Overwrite,
+                                                             CancellationToken  CancellationToken = default)
+            {
+
+                if (done)
+                    throw new InvalidOperationException("The file was committed or thrown away already.");
+
+                try
+                {
+
+                    await FlushAsync(CancellationToken).ConfigureAwait(false);
+                    await Content.DisposeAsync().ConfigureAwait(false);
+
+                    if (Directory.Exists(Target))
+                        throw Error(VirtualFileSystemError.IsADirectory, "'{0}' is a directory, not a file.", File);
+
+                    try
+                    {
+                        System.IO.File.Move(Temporary, Target, Overwrite);
+                    }
+                    catch (IOException) when (!Overwrite && System.IO.File.Exists(Target))
+                    {
+                        throw AlreadyExists(File);
+                    }
+
+                    done = true;
+
+                    return Stat(File, Target)!;
+
+                }
+                catch (Exception e) when (Translate(File, e) is VirtualFileSystemException translated)
+                {
+                    throw translated;
+                }
+
+            }
+
+            public async ValueTask DisposeAsync()
+            {
+
+                if (done)
+                    return;
+
+                done = true;
+
+                await Content.DisposeAsync().ConfigureAwait(false);
+
+                try
+                {
+                    System.IO.File.Delete(Temporary);
+                }
+                catch
+                {
+                    // A leftover with a name nobody sees.
+                }
+
+            }
+
+        }
+
+        #endregion
+
+
         #region (private) Physical(Path)
 
         /// <summary>

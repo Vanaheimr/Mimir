@@ -268,6 +268,62 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
+        #region StageAsync          (File, KeepContent, ...)
+
+        /// <inheritdoc/>
+        public async ValueTask<IStagedFile> StageAsync(VirtualPath        File,
+                                                       Boolean            KeepContent,
+                                                       CancellationToken  CancellationToken = default)
+        {
+
+            var existing = await Locked(() => {
+
+                               var (_, node) = WritableTarget(File, Overwrite: true);
+
+                               return KeepContent && node?.Content is Byte[] content
+                                          ? content.ToArray()
+                                          : [];
+
+                           }).ConfigureAwait(false);
+
+            var buffer = new MemoryStream();
+            buffer.Write(existing);
+            buffer.Position = 0;
+
+            return new StagedFile(this, File, buffer);
+
+        }
+
+        private sealed class StagedFile(MemoryStorage  Storage,
+                                        VirtualPath    File,
+                                        MemoryStream   Content) : IStagedFile
+        {
+
+            public VirtualPath  File     { get; } = File;
+
+            public Stream       Content  { get; } = Content;
+
+            public ValueTask FlushAsync(CancellationToken CancellationToken = default)
+                => ValueTask.CompletedTask;
+
+            public ValueTask<StorageEntry> CommitAsync(Boolean            Overwrite,
+                                                       CancellationToken  CancellationToken = default)
+            {
+                Content.Position = 0;
+                return Storage.WriteAsync(File, Content, Overwrite, CancellationToken);
+            }
+
+            public ValueTask DisposeAsync()
+            {
+                Content.Dispose();
+                return ValueTask.CompletedTask;
+            }
+
+        }
+
+        #endregion
+
+
         #region (private) Find(Path) / ParentOf(Path, Doing) / WritableTarget(File, Overwrite)
 
         private Node? Find(VirtualPath Path)

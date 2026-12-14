@@ -33,6 +33,44 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
 
     /// <summary>
+    /// A file being written piece by piece, in any order, as SFTP writes it:
+    /// a place of its own, which becomes the file only when it is committed -
+    /// until then, whoever reads the file reads what it was before.
+    /// </summary>
+    /// <remarks>
+    /// Disposed of without a commit, it is thrown away and the file stays as
+    /// it was.
+    /// </remarks>
+    public interface IStagedFile : IAsyncDisposable
+    {
+
+        /// <summary>
+        /// The file it is to become.
+        /// </summary>
+        VirtualPath  File       { get; }
+
+        /// <summary>
+        /// What it holds so far: to be read, written and sought in.
+        /// </summary>
+        Stream       Content    { get; }
+
+        /// <summary>
+        /// Everything written so far on the disk, not only in a cache.
+        /// </summary>
+        ValueTask FlushAsync(CancellationToken CancellationToken = default);
+
+        /// <summary>
+        /// Make it the file - all of it at once.
+        /// </summary>
+        /// <param name="Overwrite">Whether a file that is there by now is replaced.</param>
+        /// <param name="CancellationToken">Stops the commit; the file then stays as it was.</param>
+        ValueTask<StorageEntry> CommitAsync(Boolean            Overwrite,
+                                            CancellationToken  CancellationToken = default);
+
+    }
+
+
+    /// <summary>
     /// Where the bytes of one part of the virtual file system are: a directory
     /// on a disk of the server, or memory in the tests.
     /// </summary>
@@ -124,6 +162,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         ValueTask<StorageEntry>               SetLastModifiedAsync(VirtualPath     Path,
                                                                    DateTimeOffset  LastModified,
+                                                                   CancellationToken  CancellationToken = default);
+
+        /// <summary>
+        /// A place to write the file in, piece by piece, in a directory that is
+        /// there - empty, or holding what the file holds now.
+        /// </summary>
+        /// <param name="File">The file it is to become.</param>
+        /// <param name="KeepContent">Whether it begins with what the file holds now, where there is one.</param>
+        /// <param name="CancellationToken">Stops the copying of what the file holds now.</param>
+        ValueTask<IStagedFile>                StageAsync          (VirtualPath  File,
+                                                                   Boolean      KeepContent,
                                                                    CancellationToken  CancellationToken = default);
 
     }

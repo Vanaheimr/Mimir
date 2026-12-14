@@ -13,9 +13,9 @@ repository as a submodule beside Hermod and Styx.
 > **Status: early.** The virtual file system, logins, mounts, the HTTP API
 > — signing in, listing, downloading with ranges, streamed uploads, folders,
 > removing and moving — a file browser on it, an SSH server for the
-> administrators' command line, links for people without a login, and
-> WebDAV with locks are there and tested. SFTP and sync are the next
-> phases. Clients for Windows, macOS and Linux are planned as sister
+> administrators' command line, links for people without a login,
+> WebDAV with locks, and SFTP are there and tested. Sync is the next
+> phase. Clients for Windows, macOS and Linux are planned as sister
 > projects.
 
 ## What is where
@@ -29,7 +29,7 @@ repository as a submodule beside Hermod and Styx.
 | `Mimir/Locks/` | `LockTable`: WebDAV's write locks, in memory — the virtual file system checks them for every protocol. See below |
 | `Mimir/WebDAV/` | `IfHeader`, the If header of RFC 4918, parsed |
 | `Mimir/Shares/` | the links for people without a login in `shares.json` — only the hashes of their tokens. See below |
-| `Mimir/SSH/` | `MimirSshServer`: Hermod's SSH server, public keys only, with `SshKeys` — one OpenSSH authorized_keys file per login. See below |
+| `Mimir/SSH/` | `MimirSshServer`: Hermod's SSH server, public keys only, with `SshKeys` — one OpenSSH authorized_keys file per login — and `MimirSftpFileSystem`, the virtual file system over SFTP. See below |
 | `Mimir/Server/` | `MimirServer`: Hermod's HTTP server, the API under `/api` (sessions in `MimirServer.Session.cs`, files in `MimirServer.Files.cs`, links in `MimirServer.Shares.cs`), WebDAV under `/dav` (`MimirServer.WebDAV.cs`), and the frontend as a single-page application with a strict CSP; `SessionStore`, `LoginThrottle`, and `FileHTTP` for ranges and preconditions |
 | `Frontend/` | the web frontend: TypeScript, SCSS, webpack — no framework. Built by `Mimir.csproj` and embedded into the assembly. See below |
 | `MimirTests/` | NUnit tests of all of the above |
@@ -195,20 +195,51 @@ starts Hermod's SSH server for the logins of the file system:
   directory, as OpenSSH's authorized_keys has them — options such as
   `from=`, `restrict` or `expiry-time` included. A key file lets nobody in on
   its own: the login has to exist as well.
+- **SFTP** for every login with a key — see below. `Sftp = false` leaves it
+  out; then only the logins of `ShellGroup` may sign in at all.
 - **A shell channel** goes to the `ShellHandler` — in MimirCLI, its command
   line — for the logins of `ShellGroup` (`admins`) alone. Nobody gets a shell
-  of the machine, an `exec` of a command of their choosing, or a tunnel; a
-  login outside the group is turned away right after it signed in. SFTP for
-  every login comes on the same port in a later phase.
+  of the machine, an `exec` of a command of their choosing, or a tunnel.
 - **What let a login in is asked again** whenever it or its keys change
-  through `Accounts` or `SshKeys` — both raise `Changed`: a removed login, one
-  taken out of the group, a key taken away end the sessions it has open at
-  once, and every new shell asks again before it begins. A new password
-  leaves a session signed in with a key alone.
+  through `Accounts` or `SshKeys` — both raise `Changed`: a removed login or
+  a key taken away end the sessions it has open at once, a login taken out
+  of the group its shells; and every new session asks again before it
+  begins. A new password leaves a session signed in with a key alone.
 - `Port` is the one bound (give 0 for the system's choice), `HostKey` the
   fingerprint as ssh shows it, `KnownHostsLine(host)` the line a client's
-  known_hosts needs, `Sessions` who is signed in, `End(login, because)` ends
-  theirs.
+  known_hosts needs, `Sessions` who is signed in — `Kind` says `shell` or
+  `sftp` — `End(login, because)` ends theirs.
+
+### SFTP
+
+The `sftp` subsystem is the login's view of the virtual file system, as
+`MimirSftpFileSystem` serves it over Hermod's SFTP server (version 3, with
+OpenSSH's extensions): `sftp`, WinSCP, FileZilla, rclone, sshfs.
+
+- **What a login sees and may do is what it may over HTTP and WebDAV**: the
+  same `FileSystemView`, asked anew for every request. A client begins in
+  `/home`; `..` stops at `/`. A file shows `0644` where the login may write
+  it and `0444` where not, a directory `0755` or `0555`.
+- **A file opened for writing is written next to where it belongs**, under
+  a name of Mimir's own — in any order, as sshfs writes, or appended to — and
+  becomes the file when the client closes it, all of it at once. Until then
+  everybody else reads what it was; a session that ends with a file still
+  open — the connection gone, the session ended — throws it away, and the
+  file stays as it was. A file opened to be read and written begins with
+  what is in it.
+- **Locks hold**: SFTP has no lock tokens to give along, so what is locked
+  over WebDAV is `Permission denied` here — at the open, and again at the
+  close, should somebody have locked the file meanwhile.
+- `rename` refuses where something is at the new path, as SFTP has it;
+  `posix-rename@openssh.com` replaces a file in one step. A move into another
+  mount is refused, as everywhere — the client copies.
+- `remove` is for files, `rmdir` for empty directories.
+- **SETSTAT** sets the size and the time of the last change — on an open
+  file, at the moment it is written, which is what `put -p` needs. Mimir
+  keeps no owners and no permissions but who may write: a change of either,
+  or a mode other than the one shown, is refused, and then nothing of the
+  request is done.
+- No symbolic links: Mimir's storages have none.
 
 ## The file browser
 

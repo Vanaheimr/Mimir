@@ -228,6 +228,65 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region OpenWriteAsync      (File, KeepContent, ...)
+
+        /// <summary>
+        /// The file, to be written piece by piece and in any order - as SFTP
+        /// writes - and to become what was written only when it is committed:
+        /// until then, everybody else reads what it was before.
+        /// </summary>
+        /// <param name="File">The file.</param>
+        /// <param name="KeepContent">Whether the writing begins with what the file holds now, where there is one.</param>
+        /// <param name="CancellationToken">Stops the copying of what the file holds now.</param>
+        public async ValueTask<StagedWrite> OpenWriteAsync(VirtualPath        File,
+                                                           Boolean            KeepContent,
+                                                           CancellationToken  CancellationToken = default)
+        {
+
+            var stored = Writable(ResolveForCreate(File, $"write '{File.Name}' into"), "write");
+
+            if (stored.IsStorageRoot)
+                throw new VirtualFileSystemException(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+
+            var isNew = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false) is null;
+
+            RequireUnlocked(stored, Descendants: false, Membership: isNew);
+
+            var staged = await Shown(stored, () => stored.Storage.StageAsync(stored.Inside, KeepContent, CancellationToken)).ConfigureAwait(false);
+
+            return new StagedWrite(this, File, stored.Storage, staged);
+
+        }
+
+        /// <summary>
+        /// The file being written, committed: asked again whether this login
+        /// may write it, and whether it is locked - the grant may have been
+        /// taken away, or somebody may have locked it, while it was written.
+        /// </summary>
+        internal async ValueTask<FileEntry> CommitAsync(VirtualPath        File,
+                                                        IStorage           Storage,
+                                                        IStagedFile        Staged,
+                                                        Boolean            Overwrite,
+                                                        CancellationToken  CancellationToken)
+        {
+
+            var stored = Writable(ResolveForCreate(File, $"write '{File.Name}' into"), "write");
+
+            if (!ReferenceEquals(stored.Storage, Storage) || stored.Inside != Staged.File)
+                throw new VirtualFileSystemException(VirtualFileSystemError.Unavailable, $"'{File}' is somewhere else now than when its writing began.");
+
+            var isNew = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false) is null;
+
+            RequireUnlocked(stored, Descendants: false, Membership: isNew);
+
+            var entry = await Shown(stored, () => Staged.CommitAsync(Overwrite, CancellationToken)).ConfigureAwait(false);
+
+            return Entry(stored, File, entry);
+
+        }
+
+        #endregion
+
         #region CreateDirectoryAsync(Directory, ...)
 
         /// <summary>

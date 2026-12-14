@@ -1,0 +1,394 @@
+/*
+ * Copyright (c) 2010-2026 GraphDefined GmbH <achim.friedland@graphdefined.com>
+ * This file is part of Vanaheimr Mimir <https://www.github.com/Vanaheimr/Mimir>
+ *
+ * Licensed under the Affero GPL license, Version 3.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.gnu.org/licenses/agpl.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#region Usings
+
+using System.Text;
+
+using NUnit.Framework;
+
+using org.GraphDefined.Vanaheimr.Hermod.SSH.SFTP;
+
+#endregion
+
+namespace org.GraphDefined.Vanaheimr.Mimir.Tests
+{
+
+    /// <summary>
+    /// The virtual file system over SFTP, without the SSH around it: paths,
+    /// uploads in any order that become the file only when closed, what a
+    /// login may, locks, and attributes.
+    /// </summary>
+    [TestFixture]
+    public class MimirSftpFileSystemTests
+    {
+
+        #region Data
+
+        private const SftpOpenFlags Upload = SftpOpenFlags.Write | SftpOpenFlags.Create | SftpOpenFlags.Truncate;
+
+        private String             root        = null!;
+        private Accounts           accounts    = null!;
+        private VirtualFileSystem  fileSystem  = null!;
+
+        #endregion
+
+        #region SetUp() / TearDown()
+
+        [SetUp]
+        public void SetUp()
+        {
+
+            root = Path.Combine(Path.GetTempPath(), "mimir-sftp-tests", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(root, "photos", "album"));
+            Directory.CreateDirectory(Path.Combine(root, "team"));
+            File.WriteAllText(Path.Combine(root, "photos", "album", "one.txt"), "one");
+            File.WriteAllText(Path.Combine(root, "photos", "notes.txt"),        "0123456789");
+
+            accounts = new Accounts(null);
+            accounts.Add("alice", "a password", [ "family" ]);
+            accounts.Add("bob",   "a password");
+
+            var mounts = new MountTable(null);
+            mounts.Add(VirtualPath.Parse("/photos"), Path.Combine(root, "photos"), null, [ new MountGrant("@family", Access.Write), new MountGrant("*", Access.Read) ]);
+            mounts.Add(VirtualPath.Parse("/team"),   Path.Combine(root, "team"),   null, [ new MountGrant("@family", Access.Write) ]);
+
+            fileSystem = new VirtualFileSystem(accounts,
+                                               mounts,
+                                               login => new LocalStorage(Path.Combine(root, "homes", login), CreateRoot: true),
+                                               mount => new LocalStorage(mount.Directory));
+
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+
+        #endregion
+
+        #region Helpers
+
+        private MimirSftpFileSystem Sftp(String Login)
+            => new (fileSystem, Login);
+
+        private String OnDisk(params String[] Path)
+            => File.ReadAllText(System.IO.Path.Combine([ root, .. Path ]));
+
+        private IEnumerable<String> Leftovers()
+            => Directory.EnumerateFiles(root, $"{VirtualPath.ReservedPrefix}*", SearchOption.AllDirectories);
+
+        private static async Task<SftpStatusCode> Refused(Func<Task> Operation)
+        {
+            try
+            {
+                await Operation();
+            }
+            catch (SftpException e)
+            {
+                return e.Code;
+            }
+            throw new AssertionException("It was not refused.");
+        }
+
+        #endregion
+
+
+        [Test]
+        public async Task Paths_BeginInTheHomeDirectory_AndClimbNoHigherThanTheRoot()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            Assert.Multiple(async () => {
+                Assert.That(await sftp.RealPathAsync("."),                       Is.EqualTo("/home"));
+                Assert.That(await sftp.RealPathAsync(""),                        Is.EqualTo("/home"));
+                Assert.That(await sftp.RealPathAsync("docs/./a.txt"),            Is.EqualTo("/home/docs/a.txt"));
+                Assert.That(await sftp.RealPathAsync(".."),                      Is.EqualTo("/"));
+                Assert.That(await sftp.RealPathAsync("../../../photos//album/"), Is.EqualTo("/photos/album"));
+                Assert.That(await sftp.RealPathAsync("/team/../photos"),         Is.EqualTo("/photos"));
+            });
+
+            Assert.That(await Refused(async () => await sftp.StatAsync("/photos/a:b")),        Is.EqualTo(SftpStatusCode.NoSuchFile));
+            Assert.That(await Refused(async () => await sftp.MakeDirectoryAsync("/home/a:b")), Is.EqualTo(SftpStatusCode.Failure));
+
+        }
+
+        [Test]
+        public async Task AnUpload_WrittenInAnyOrder_BecomesTheFileOnlyWhenClosed()
+        {
+
+            await using var sftp   = Sftp("alice");
+            await using var other  = Sftp("alice");
+
+            var handle = await sftp.OpenAsync("/photos/notes.txt", Upload);
+
+            await sftp.WriteAsync(handle, 5, "world"u8.ToArray());
+            await sftp.WriteAsync(handle, 0, "hello"u8.ToArray());
+
+            Assert.Multiple(async () => {
+                Assert.That(OnDisk("photos", "notes.txt"),                           Is.EqualTo("0123456789"), "everybody else reads what it was");
+                Assert.That((await other.StatAsync("/photos/notes.txt")).Size,       Is.EqualTo(10));
+                Assert.That((await sftp. StatAsync("/photos/notes.txt")).Size,       Is.EqualTo(10), "the session itself sees how far it got");
+                Assert.That(Leftovers().Count(),                                     Is.EqualTo(1));
+            });
+
+            await sftp.CloseAsync(handle);
+
+            Assert.Multiple(() => {
+                Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("helloworld"));
+                Assert.That(Leftovers(),                   Is.Empty);
+                Assert.That(sftp.OpenHandles,              Is.EqualTo(0));
+            });
+
+        }
+
+        [Test]
+        public async Task AnUploadLeftOpen_WhenTheSessionEnds_IsThrownAway()
+        {
+
+            var sftp    = Sftp("alice");
+            var handle  = await sftp.OpenAsync("/photos/notes.txt", Upload);
+
+            await sftp.WriteAsync(handle, 0, "half"u8.ToArray());
+
+            var created = await sftp.OpenAsync("/home/new.txt", Upload);
+            await sftp.WriteAsync(created, 0, "new"u8.ToArray());
+
+            var ended = false;
+            await using (var withEnd = new MimirSftpFileSystem(fileSystem, "alice", Ended: () => ended = true))
+            { }
+
+            await sftp.DisposeAsync();
+
+            Assert.Multiple(() => {
+                Assert.That(OnDisk("photos", "notes.txt"),                              Is.EqualTo("0123456789"));
+                Assert.That(File.Exists(Path.Combine(root, "homes", "alice", "new.txt")), Is.False);
+                Assert.That(Leftovers(),                                                Is.Empty);
+                Assert.That(ended,                                                      Is.True);
+            });
+
+        }
+
+        [Test]
+        public async Task OpeningWithoutTruncate_KeepsWhatIsThere_AndAppendWritesAtTheEnd()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            var handle = await sftp.OpenAsync("/photos/notes.txt", SftpOpenFlags.Read | SftpOpenFlags.Write);
+            await sftp.WriteAsync(handle, 2, "ab"u8.ToArray());
+            Assert.That(Encoding.UTF8.GetString(await sftp.ReadAsync(handle, 0, 100)), Is.EqualTo("01ab456789"));
+            await sftp.CloseAsync(handle);
+
+            handle = await sftp.OpenAsync("/photos/notes.txt", SftpOpenFlags.Write | SftpOpenFlags.Append);
+            await sftp.WriteAsync(handle, 0, "!"u8.ToArray());
+            await sftp.CloseAsync(handle);
+
+            Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("01ab456789!"));
+
+            Assert.That(await Refused(async () => await sftp.OpenAsync("/photos/notes.txt", Upload | SftpOpenFlags.Exclusive)), Is.EqualTo(SftpStatusCode.Failure));
+            Assert.That(await Refused(async () => await sftp.OpenAsync("/photos/nothing.txt", SftpOpenFlags.Write)),           Is.EqualTo(SftpStatusCode.NoSuchFile));
+            Assert.That(await Refused(async () => await sftp.OpenAsync("/photos/album", Upload)),                             Is.EqualTo(SftpStatusCode.Failure));
+
+        }
+
+        [Test]
+        public async Task AFileOpenedOnlyToBeRead_IsLeftAsItWas()
+        {
+
+            var before = File.GetLastWriteTimeUtc(Path.Combine(root, "photos", "notes.txt"));
+
+            await using var sftp = Sftp("alice");
+
+            var handle = await sftp.OpenAsync("/photos/notes.txt", SftpOpenFlags.Read | SftpOpenFlags.Write);
+            await sftp.CloseAsync(handle);
+
+            Assert.That(File.GetLastWriteTimeUtc(Path.Combine(root, "photos", "notes.txt")), Is.EqualTo(before));
+
+        }
+
+        [Test]
+        public async Task Reading_GivesRangesAndThenTheEnd()
+        {
+
+            await using var sftp = Sftp("bob");
+
+            var handle = await sftp.OpenAsync("/photos/notes.txt", SftpOpenFlags.Read);
+
+            Assert.Multiple(async () => {
+                Assert.That(Encoding.UTF8.GetString(await sftp.ReadAsync(handle, 3, 4)),   Is.EqualTo("3456"));
+                Assert.That(Encoding.UTF8.GetString(await sftp.ReadAsync(handle, 8, 100)), Is.EqualTo("89"));
+                Assert.That(await sftp.ReadAsync(handle, 10, 100),                         Is.Empty);
+            });
+
+            Assert.That(await Refused(async () => await sftp.WriteAsync(handle, 0, "x"u8.ToArray())), Is.EqualTo(SftpStatusCode.PermissionDenied));
+
+            await sftp.CloseAsync(handle);
+
+            Assert.That(await Refused(async () => await sftp.CloseAsync(handle)), Is.EqualTo(SftpStatusCode.Failure));
+
+        }
+
+        [Test]
+        public async Task Listings_ShowWhatTheLoginSees_AndWhetherItMayWrite()
+        {
+
+            await using var alice  = Sftp("alice");
+            await using var bob    = Sftp("bob");
+
+            async Task<IReadOnlyList<SftpDirectoryEntry>> List(MimirSftpFileSystem Sftp, String Path)
+            {
+                var handle  = await Sftp.OpenDirectoryAsync(Path);
+                var entries = await Sftp.ReadDirectoryAsync(handle);
+                Assert.That(await Sftp.ReadDirectoryAsync(handle), Is.Empty);
+                await Sftp.CloseAsync(handle);
+                return entries;
+            }
+
+            Assert.That((await List(alice, "/")).Select(entry => entry.Name), Is.EqualTo(new[] { "home", "photos", "team" }));
+            Assert.That((await List(bob,   "/")).Select(entry => entry.Name), Is.EqualTo(new[] { "home", "photos" }));
+
+            var forBob = await List(bob, "/photos");
+
+            Assert.Multiple(() => {
+                Assert.That(forBob.Select(entry => entry.Name),                         Is.EqualTo(new[] { "album", "notes.txt" }));
+                Assert.That(forBob[0].Attributes.IsDirectory,                           Is.True);
+                Assert.That(forBob[0].Attributes.Permissions,                           Is.EqualTo(0x416D), "040555");
+                Assert.That(forBob[1].Attributes.Permissions,                           Is.EqualTo(0x8124), "0100444");
+                Assert.That(forBob[1].Attributes.Size,                                  Is.EqualTo(10));
+            });
+
+            Assert.That((await List(alice, "/photos"))[1].Attributes.Permissions, Is.EqualTo(0x81A4), "0100644");
+
+            Assert.That(await Refused(async () => await bob.OpenAsync("/photos/new.txt", Upload)), Is.EqualTo(SftpStatusCode.PermissionDenied));
+            Assert.That(await Refused(async () => await bob.StatAsync("/team")),                   Is.EqualTo(SftpStatusCode.NoSuchFile));
+            Assert.That(await Refused(async () => await bob.MakeDirectoryAsync("/new")),           Is.EqualTo(SftpStatusCode.PermissionDenied));
+
+        }
+
+        [Test]
+        public async Task RemovingAndRenaming_GoAsSftpHasIt()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            Assert.That(await Refused(async () => await sftp.RemoveAsync("/photos/album")),          Is.EqualTo(SftpStatusCode.Failure), "remove is for files");
+            Assert.That(await Refused(async () => await sftp.RemoveDirectoryAsync("/photos/album")), Is.EqualTo(SftpStatusCode.Failure), "not empty");
+            Assert.That(await Refused(async () => await sftp.RemoveDirectoryAsync("/photos/notes.txt")), Is.EqualTo(SftpStatusCode.Failure));
+
+            await sftp.RemoveAsync("/photos/album/one.txt");
+            await sftp.RemoveDirectoryAsync("/photos/album");
+
+            await sftp.MakeDirectoryAsync("/photos/new");
+
+            var handle = await sftp.OpenAsync("/photos/other.txt", Upload);
+            await sftp.WriteAsync(handle, 0, "other"u8.ToArray());
+            await sftp.CloseAsync(handle);
+
+            Assert.That(await Refused(async () => await sftp.RenameAsync("/photos/other.txt", "/photos/notes.txt")), Is.EqualTo(SftpStatusCode.Failure), "SFTP's rename does not replace");
+            Assert.That(await Refused(async () => await sftp.RenameAsync("/photos/other.txt", "/team/other.txt")),   Is.EqualTo(SftpStatusCode.Failure), "another mount");
+
+            await sftp.RenameReplacingAsync("/photos/other.txt", "/photos/notes.txt");
+            await sftp.RenameAsync("/photos/notes.txt", "/photos/new/notes.txt");
+
+            Assert.That(OnDisk("photos", "new", "notes.txt"), Is.EqualTo("other"));
+
+            Assert.That(await Refused(async () => await sftp.RemoveDirectoryAsync("/photos")), Is.EqualTo(SftpStatusCode.PermissionDenied), "a mount point");
+
+        }
+
+        [Test]
+        public async Task Attributes_SetTheTimeAndTheSize_AndNothingMimirDoesNotKeep()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            var then = new DateTimeOffset(2020, 2, 2, 12, 0, 0, TimeSpan.Zero);
+
+            await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { ModifyTime = then });
+            Assert.That((await sftp.StatAsync("/photos/notes.txt")).ModifyTime, Is.EqualTo(then));
+
+            await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { Size = 4, Permissions = 0x81A4 });
+            Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("0123"));
+
+            // As "put -p" does it: the times set on the open file, before it is closed.
+            var handle = await sftp.OpenAsync("/home/kept.txt", Upload);
+            await sftp.WriteAsync(handle, 0, "kept"u8.ToArray());
+            await sftp.SetAttributesAsync("/home/kept.txt", new SftpFileAttributes { ModifyTime = then, Size = 3 });
+            await sftp.CloseAsync(handle);
+
+            Assert.Multiple(async () => {
+                Assert.That(OnDisk("homes", "alice", "kept.txt"),                     Is.EqualTo("kep"));
+                Assert.That((await sftp.StatAsync("/home/kept.txt")).ModifyTime,     Is.EqualTo(then));
+            });
+
+            Assert.That(await Refused(async () => await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { Permissions = 0x81FF })),         Is.EqualTo(SftpStatusCode.OpUnsupported));
+            Assert.That(await Refused(async () => await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { UserId = 0, GroupId = 0 })),     Is.EqualTo(SftpStatusCode.OpUnsupported));
+            Assert.That(await Refused(async () => await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { Size = 0, Permissions = 0x81FF })), Is.EqualTo(SftpStatusCode.OpUnsupported));
+            Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("0123"), "all or nothing");
+
+            await using var bob = Sftp("bob");
+            Assert.That(await Refused(async () => await bob.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { ModifyTime = then })), Is.EqualTo(SftpStatusCode.PermissionDenied));
+
+        }
+
+        [Test]
+        public async Task WhatIsLockedOverWebDAV_IsLockedOverSftp()
+        {
+
+            var alice = fileSystem.For(accounts.Find("alice")!);
+            await alice.LockAsync(VirtualPath.Parse("/photos/notes.txt"), Exclusive: true, Infinite: false, Owner: null, Timeout: TimeSpan.FromMinutes(5));
+
+            await using var sftp = Sftp("alice");
+
+            Assert.That(await Refused(async () => await sftp.OpenAsync("/photos/notes.txt", Upload)), Is.EqualTo(SftpStatusCode.PermissionDenied));
+            Assert.That(await Refused(async () => await sftp.RemoveAsync("/photos/notes.txt")),       Is.EqualTo(SftpStatusCode.PermissionDenied));
+
+            // Locked while it was being written: the close is refused, and the file stays.
+            var handle = await sftp.OpenAsync("/photos/album/one.txt", Upload);
+            await sftp.WriteAsync(handle, 0, "changed"u8.ToArray());
+            await alice.LockAsync(VirtualPath.Parse("/photos/album/one.txt"), Exclusive: true, Infinite: false, Owner: null, Timeout: TimeSpan.FromMinutes(5));
+
+            Assert.That(await Refused(async () => await sftp.CloseAsync(handle)), Is.EqualTo(SftpStatusCode.PermissionDenied));
+            Assert.That(OnDisk("photos", "album", "one.txt"), Is.EqualTo("one"));
+            Assert.That(Leftovers(), Is.Empty);
+
+        }
+
+        [Test]
+        public async Task ALoginRemovedWhileWriting_WritesNothing()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            var handle = await sftp.OpenAsync("/photos/notes.txt", Upload);
+            await sftp.WriteAsync(handle, 0, "gone"u8.ToArray());
+
+            accounts.Remove("alice");
+
+            Assert.That(await Refused(async () => await sftp.CloseAsync(handle)), Is.EqualTo(SftpStatusCode.PermissionDenied));
+            Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("0123456789"));
+            Assert.That(await Refused(async () => await sftp.StatAsync("/photos")), Is.EqualTo(SftpStatusCode.PermissionDenied));
+
+        }
+
+    }
+
+}

@@ -354,6 +354,103 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
 
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task EveryLoginWithAKey_GetsItsFilesOverSftp_ButOnlyAnAdministratorTheShell(CancellationToken CancellationToken)
+        {
+
+            await using (var client = await Connect("bob", bobKey, CancellationToken))
+            await using (var sftp   = await client.OpenSFTPClient(CancellationToken))
+            {
+
+                Assert.That(await sftp.RealPathAsync(".", CancellationToken), Is.EqualTo("/home"));
+
+                await sftp.UploadAsync("notes.txt", "hello"u8.ToArray(), CancellationToken);
+
+                Assert.That(Encoding.UTF8.GetString(await sftp.DownloadAsync("/home/notes.txt", CancellationToken)), Is.EqualTo("hello"));
+
+                await sftp.UploadAsync("/home/notes.new", "hello again"u8.ToArray(), CancellationToken);
+                await sftp.PosixRenameAsync("/home/notes.new", "/home/notes.txt", CancellationToken);
+
+                Assert.That(Encoding.UTF8.GetString(await sftp.DownloadAsync("notes.txt", CancellationToken)), Is.EqualTo("hello again"));
+                Assert.That((await sftp.ListDirectoryAsync("/", CancellationToken)).Select(entry => entry.Name), Does.Contain("home"));
+
+                var session = server.Sessions.Single();
+
+                Assert.Multiple(() => {
+                    Assert.That(session.Login,  Is.EqualTo("bob"));
+                    Assert.That(session.Kind,   Is.EqualTo("sftp"));
+                });
+
+            }
+
+            await WaitUntil(() => server.Sessions.Count == 0, CancellationToken);
+
+            await Assert.CatchAsync<Exception>(async () => await Refused("bob", bobKey, CancellationToken), "the shell is for @admins");
+
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task AnSftpSession_WhoseKeyIsTakenAway_IsEndedAtOnce(CancellationToken CancellationToken)
+        {
+
+            await using var client  = await Connect("bob", bobKey, CancellationToken);
+            await using var sftp    = await client.OpenSFTPClient(CancellationToken);
+
+            await sftp.StatAsync("/home", CancellationToken);
+
+            var session = server.Sessions.Single();
+
+            keys.Remove("bob", SshFingerprint.Sha256(bobKey.PublicKeyBlob));
+
+            Assert.That(session.EndedBecause, Does.Contain("no key of its"));
+
+            await WaitUntil(() => server.Sessions.Count == 0, CancellationToken);
+
+            await Assert.CatchAsync<Exception>(async () => await sftp.StatAsync("/home", CancellationToken));
+
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task WithoutSftp_OnlyAnAdministratorSignsIn(CancellationToken CancellationToken)
+        {
+
+            await using var withoutSftp = await MimirSshServer.Start(new MimirSshServerOptions {
+                                                                         FileSystem    = server.Options.FileSystem,
+                                                                         Keys          = keys,
+                                                                         HostKey       = SshHostKey.GenerateEd25519(),
+                                                                         Port          = 0,
+                                                                         ShellHandler  = Shell,
+                                                                         Sftp          = false
+                                                                     });
+
+            await Assert.CatchAsync<Exception>(async () => {
+                await using var client = await SSHClient.Connect("127.0.0.1",
+                                                                 IPPort.Parse(withoutSftp.Port),
+                                                                 new SSHClientOptions {
+                                                                     Username       = User_Id.Parse("bob"),
+                                                                     Credentials    = [ bobKey ],
+                                                                     VerifyHostKey  = blob => blob.AsSpan().SequenceEqual(withoutSftp.HostPublicKey.Blob)
+                                                                 },
+                                                                 CancellationToken);
+                await using var sftp = await client.OpenSFTPClient(CancellationToken);
+            });
+
+        }
+
+
+        #region (private static) WaitUntil(Condition, CancellationToken)
+
+        private static async Task WaitUntil(Func<Boolean> Condition, CancellationToken CancellationToken)
+        {
+            while (!Condition())
+                await Task.Delay(20, CancellationToken);
+        }
+
+        #endregion
+
         #region (private) SignIn(Login, Key, CancellationToken) / Refused(...)
 
         private async Task<(SSHClient, SshClientShell, StringBuilder)> SignIn(String Login, ISshHostKey Key, CancellationToken CancellationToken)
