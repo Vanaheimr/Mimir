@@ -23,6 +23,13 @@
     <ProjectReference Include="..\..\Styx\Styx\Styx.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The messages of the sync subsystem over SSH: one source for the
+         server and its clients, which keep it in their library. -->
+    <PackageReference Include="System.Formats.Cbor" Version="11.0.0" />
+    <Compile Include="..\MimirSyncClient\Protocol\SyncWire.cs" Link="SSH\SyncWire.cs" />
+  </ItemGroup>
+
   <!--
     SkipFrontendBuild and WithoutFrontend belong to this project alone and
     stop here.

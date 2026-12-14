@@ -74,6 +74,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
     /// "Authorization: TOTP" - good for a minute and a half at most, wherever
     /// it ends up. Making them is up to the program, as signing with a key.
     /// </para>
+    /// <para>
+    /// A server of an ssh:// URL is talked to over the sync subsystem of its
+    /// SSH: one channel, which <see cref="OpenChannel"/> of the program opens
+    /// - and opens anew where it went. It stands in the same order as the
+    /// others: down, it is passed over as they are.
+    /// </para>
     /// </remarks>
     public sealed class ServerPool : IDisposable
     {
@@ -90,6 +96,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
             public String?          Token      { get; set; }
             public DateTimeOffset   TokenUntil { get; set; }
             public SemaphoreSlim    SigningIn  { get; } = new (1, 1);
+            public SyncConnection?  Connection { get; set; }
+            public SemaphoreSlim    Connecting { get; } = new (1, 1);
         }
 
         #endregion
@@ -168,6 +176,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         /// How long a server that was down is passed over at most.
         /// </summary>
         public TimeSpan  RetryMax         { get; init; } = TimeSpan.FromMinutes(5);
+
+        /// <summary>
+        /// Opens the channel of the sync subsystem of a server of an ssh:// URL:
+        /// the program's, which speaks SSH. Without, such servers are passed over.
+        /// </summary>
+        public SyncChannelOpener? OpenChannel { get; init; }
 
         #endregion
 
@@ -354,50 +368,176 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         #region SendAsync(Request, Completion, Wait, CancellationToken)
 
         /// <summary>
-        /// The request, sent to the first server that is up - made anew for
-        /// every server it is tried with - and the answer, with the server that
-        /// gave it.
+        /// The request, sent to the first server that is up and speaks HTTP -
+        /// made anew for every server it is tried with - and the answer, with
+        /// the server that gave it.
         /// </summary>
         /// <param name="Request">Makes the request for a server.</param>
         /// <param name="Completion">Whether the answer is read whole, or its headers only.</param>
         /// <param name="Wait">How long the server is asked to wait, beyond <see cref="RequestTimeout"/>.</param>
         /// <param name="CancellationToken">Stops it all.</param>
-        public async Task<(SyncServer Server, HttpResponseMessage Response)> SendAsync(Func<SyncServer, HttpRequestMessage>  Request,
-                                                                                       HttpCompletionOption                  Completion         = HttpCompletionOption.ResponseContentRead,
-                                                                                       TimeSpan                              Wait               = default,
-                                                                                       CancellationToken                     CancellationToken  = default)
+        public Task<(SyncServer Server, HttpResponseMessage Response)> SendAsync(Func<SyncServer, HttpRequestMessage>  Request,
+                                                                                 HttpCompletionOption                  Completion         = HttpCompletionOption.ResponseContentRead,
+                                                                                 TimeSpan                              Wait               = default,
+                                                                                 CancellationToken                     CancellationToken  = default)
+
+            => UseAsync(async server => (server, await SendToServerAsync(server, () => Request(server), Completion, Wait, CancellationToken).ConfigureAwait(false)),
+                        CancellationToken,
+                        Where: server => !server.IsSsh);
+
+        #endregion
+
+        #region (internal) UseAsync(Attempt, CancellationToken)
+
+        /// <summary>
+        /// What the attempt gives with the first server that is up: one after
+        /// the other, the preferred first, as long as each fails with a
+        /// <see cref="ServerFailedException"/>.
+        /// </summary>
+        internal async Task<T> UseAsync<T>(Func<SyncServer, Task<T>>  Attempt,
+                                           CancellationToken          CancellationToken,
+                                           Func<SyncServer, Boolean>? Where = null)
         {
 
             var errors = new List<String>();
 
-            foreach (var member in Candidates())
+            foreach (var member in Candidates().Where(member => Where?.Invoke(member.Server) != false))
             {
+
+                CancellationToken.ThrowIfCancellationRequested();
 
                 try
                 {
 
-                    var (response, stale) = await SendAsync(member, Request(member.Server), Completion, Wait, CancellationToken).ConfigureAwait(false);
+                    var result = await Attempt(member.Server).ConfigureAwait(false);
 
-                    // The token it does not take any more is forgotten: once
-                    // more, with a new sign-in.
-                    if (stale)
-                    {
-                        response.Dispose();
-                        (response, _) = await SendAsync(member, Request(member.Server), Completion, Wait, CancellationToken).ConfigureAwait(false);
-                    }
+                    if (member.Server.IsSsh)
+                        Up(member);
 
-                    return (member.Server, response);
+                    return result;
 
                 }
                 catch (ServerFailedException e)
                 {
+
+                    // Over HTTP, the server is marked down where it failed.
+                    if (member.Server.IsSsh)
+                        Down(member, e.Message);
+
                     errors.Add($"{member.Server}: {e.Message}");
+
+                }
+                catch (MimirApiException) when (member.Server.IsSsh)
+                {
+                    // It answered: it is up.
+                    Up(member);
+                    throw;
                 }
 
             }
 
             throw new ServersUnavailableException("No server could be reached - " + String.Join("; ", errors));
 
+        }
+
+        #endregion
+
+        #region (internal) SendToServerAsync(Server, Request, Completion, Wait, CancellationToken)
+
+        /// <summary>
+        /// The request, sent to the given server of an http(s):// URL - once
+        /// more, with a new sign-in, where it did not take the token any more.
+        /// </summary>
+        internal async Task<HttpResponseMessage> SendToServerAsync(SyncServer                Server,
+                                                                   Func<HttpRequestMessage>  Request,
+                                                                   HttpCompletionOption      Completion,
+                                                                   TimeSpan                  Wait,
+                                                                   CancellationToken         CancellationToken)
+        {
+
+            var member = MemberOf(Server);
+
+            var (response, stale) = await SendAsync(member, Request(), Completion, Wait, CancellationToken).ConfigureAwait(false);
+
+            // The token it does not take any more is forgotten: once
+            // more, with a new sign-in.
+            if (stale)
+            {
+                response.Dispose();
+                (response, _) = await SendAsync(member, Request(), Completion, Wait, CancellationToken).ConfigureAwait(false);
+            }
+
+            return response;
+
+        }
+
+        #endregion
+
+        #region (internal) ConnectionOfAsync(Server, CancellationToken)
+
+        /// <summary>
+        /// The connection to the sync subsystem of a server of an ssh:// URL:
+        /// the one there is, or a new one.
+        /// </summary>
+        internal async Task<SyncConnection> ConnectionOfAsync(SyncServer         Server,
+                                                              CancellationToken  CancellationToken)
+        {
+
+            var member = MemberOf(Server);
+
+            if (member.Connection is { IsOpen: true } open)
+                return open;
+
+            var opener = OpenChannel ?? throw new ServerFailedException(Server, "this program does not speak SSH");
+
+            await member.Connecting.WaitAsync(CancellationToken).ConfigureAwait(false);
+
+            try
+            {
+
+                if (member.Connection is { IsOpen: true } opened)
+                    return opened;
+
+                if (member.Connection is SyncConnection old)
+                {
+                    member.Connection = null;
+                    await old.DisposeAsync().ConfigureAwait(false);
+                }
+
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
+                timeout.CancelAfter(ConnectTimeout + RequestTimeout);
+
+                try
+                {
+                    return member.Connection = await SyncConnection.OpenAsync(Server, Login, opener, timeout.Token).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is not MimirApiException and not ServerFailedException &&
+                                          !CancellationToken.IsCancellationRequested)
+                {
+                    throw new ServerFailedException(Server,
+                                                    e is OperationCanceledException
+                                                        ? "no SSH in time"
+                                                        : e.InnerException?.Message ?? e.Message,
+                                                    e);
+                }
+
+            }
+            finally
+            {
+                member.Connecting.Release();
+            }
+
+        }
+
+        #endregion
+
+        #region (private) MemberOf(Server)
+
+        private Member MemberOf(SyncServer Server)
+        {
+            lock (padlock)
+                return members.FirstOrDefault(member => member.Server == Server)
+                           ?? throw new ArgumentException($"{Server} is none of the pool's servers.", nameof(Server));
         }
 
         #endregion
@@ -416,15 +556,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                            CancellationToken     CancellationToken  = default)
         {
 
-            Member? member;
-
-            lock (padlock)
-                member = members.FirstOrDefault(member => member.Server == Server);
-
-            if (member is null)
-                throw new ArgumentException($"{Server} is none of the pool's servers.", nameof(Server));
-
-            return (await SendAsync(member, Request, Completion, Wait, CancellationToken).ConfigureAwait(false)).Response;
+            return (await SendAsync(MemberOf(Server), Request, Completion, Wait, CancellationToken).ConfigureAwait(false)).Response;
 
         }
 
@@ -735,6 +867,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                 {
                     member.Client?.Dispose();
                     member.SigningIn.Dispose();
+                    if (member.Connection is SyncConnection connection)
+                        _ = connection.DisposeAsync().AsTask();
                 }
         }
 

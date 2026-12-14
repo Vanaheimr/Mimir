@@ -336,6 +336,15 @@ folder.Logged += (level, message) => Console.WriteLine($"{level}: {message}");
 await folder.RunAsync(cancellationToken);   // or SyncAsync() for one pass
 ```
 
+**Over SSH.** A server can be `ssh://files.example.org:8022` as well, with
+the fingerprint of its host key — `new SyncServer(url, "SHA256:...")` — and
+mixed with HTTPS servers in one pool, in one order to fail over. The library
+has no SSH of its own here either: the program gives `ServerPool.OpenChannel`,
+which opens the channel of the [sync subsystem](#sync-over-ssh) — signed in
+with the login's key or its one-time passwords, never a password — and the
+pool keeps one channel to each SSH server, opened when it is first asked. A
+program without `OpenChannel` passes SSH servers over and says why.
+
 ## Links for people without a login
 
 A login shares a file or a folder with a link — `/s/<token>` — that anybody
@@ -449,10 +458,13 @@ starts Hermod's SSH server for the logins of the file system:
   a key taken away end the sessions it has open at once, a login taken out
   of the group its shells; and every new session asks again before it
   begins. A new password leaves a session signed in with a key alone.
+- **The sync subsystem** `mimir-sync@graphdefined.com` for every login with
+  a key or a one-time password secret — see below; `Sync = false` leaves it
+  out, and without `Replication` it has no feed and no servers to name.
 - `Port` is the one bound (give 0 for the system's choice), `HostKey` the
   fingerprint as ssh shows it, `KnownHostsLine(host)` the line a client's
-  known_hosts needs, `Sessions` who is signed in — `Kind` says `shell` or
-  `sftp` — `End(login, because)` ends theirs.
+  known_hosts needs, `Sessions` who is signed in — `Kind` says `shell`,
+  `sftp` or `sync` — `End(login, because)` ends theirs.
 
 ### SFTP
 
@@ -487,6 +499,41 @@ OpenSSH's extensions): `sftp`, WinSCP, FileZilla, rclone, sshfs.
   or a mode other than the one shown, is refused, and then nothing of the
   request is done.
 - No symbolic links: Mimir's storages have none.
+
+### Sync over SSH
+
+What a sync client does over HTTP, it can do over a channel of an SSH
+connection: the subsystem `mimir-sync@graphdefined.com`, with Hermod's
+message frames — HELLO with the subprotocol `mimir-sync.1`, then binary
+messages — and in every message one CBOR map (RFC 8949) with text keys. One
+channel carries many requests at once: a feed that waits holds up nothing.
+
+| Request `{"id": 7, "op": ...}` | What else it has | The result |
+|---|---|---|
+| `feed` | `since`, `path`, `wait` (seconds, at most 60), `max` | `node`, `cursor`, `reset`, `more`, `places`, `states` — as `GET sync` |
+| `state` | `path` | the state of one file, as `GET sync/state/{path}` |
+| `servers` | — | `servers`: `url`, `name`, `certificate` |
+| `get` | `path` | the file in `data` pieces first, then `length`, `etag`, `sha256` |
+| `put` | `path`, `length`, `sha256`, `modified`, `ifMatch` or `onlyIfNew` | the file in `data` pieces after it; then `entry`: `path`, `type`, `modified`, `size`, `etag`, `sha256` |
+| `mkdir` | `path` | `entry` — 409 `AlreadyExists` where one is |
+| `delete` | `path`, `ifMatch`, `recursive` | `{}` |
+| `move` | `from`, `to`, `ifMatch`, `overwrite` | `entry`, at its new path |
+| `cancel` | `of`: the id of a request | — the request ends, and nothing more is said of it |
+
+- **An answer** is `{"id": 7, "result": {...}}` or `{"id": 7, "error":
+  {"status": 412, "code": "AlreadyExists", "message": "..."}}` — the status
+  numbers and codes of the HTTP API.
+- **A file** goes in `{"id": 7, "data": <bytes>}` pieces of at most 256 KiB.
+  A `put` is written next to where it belongs and becomes the file only once
+  all of it is there, its length and SHA-256 checked and `ifMatch` asked
+  once more — or is thrown away, and the file stays as it was. A client that
+  sends faster than the storage writes is held back by SSH's window.
+- **SHA-256 values** are byte strings, times are tag 0 with seven decimals,
+  as the HTTP API has them.
+- **Who may** is the login the SSH connection signed in with, asked anew for
+  every request, as over HTTP. Taking its key or secret away closes the
+  channel at once, with why.
+- At most 64 requests at once on a channel; beyond that, 503.
 
 ## The file browser
 

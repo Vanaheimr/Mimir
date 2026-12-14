@@ -537,20 +537,28 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                     Action<HTTPResponse.Builder>?  Decorate   = null)
 
             => Error(Request,
-                     Exception.Error switch {
-                         VirtualFileSystemError.NotFound       => HTTPStatusCode.NotFound,
-                         VirtualFileSystemError.AccessDenied   => HTTPStatusCode.Forbidden,
-                         VirtualFileSystemError.InvalidPath    => HTTPStatusCode.BadRequest,
-                         VirtualFileSystemError.Unavailable    => HTTPStatusCode.ServiceUnavailable,
-                         VirtualFileSystemError.Locked              => HTTPStatusCode.Locked,
-                         VirtualFileSystemError.PreconditionFailed  => HTTPStatusCode.PreconditionFailed,
-                         VirtualFileSystemError.QuotaExceeded       => HTTPStatusCode.InsufficientStorage,
-                         VirtualFileSystemError.DigestMismatch      => HTTPStatusCode.BadRequest,
-                         _                                     => HTTPStatusCode.Conflict
-                     },
+                     StatusOf(Exception.Error),
                      Exception.Error.ToString(),
                      Exception.Message,
                      Decorate);
+
+        /// <summary>
+        /// The status code of what the virtual file system refused - over HTTP,
+        /// and as the sync subsystem of SSH tells it.
+        /// </summary>
+        internal static HTTPStatusCode StatusOf(VirtualFileSystemError Error)
+
+            => Error switch {
+                   VirtualFileSystemError.NotFound            => HTTPStatusCode.NotFound,
+                   VirtualFileSystemError.AccessDenied        => HTTPStatusCode.Forbidden,
+                   VirtualFileSystemError.InvalidPath         => HTTPStatusCode.BadRequest,
+                   VirtualFileSystemError.Unavailable         => HTTPStatusCode.ServiceUnavailable,
+                   VirtualFileSystemError.Locked              => HTTPStatusCode.Locked,
+                   VirtualFileSystemError.PreconditionFailed  => HTTPStatusCode.PreconditionFailed,
+                   VirtualFileSystemError.QuotaExceeded       => HTTPStatusCode.InsufficientStorage,
+                   VirtualFileSystemError.DigestMismatch      => HTTPStatusCode.BadRequest,
+                   _                                          => HTTPStatusCode.Conflict
+               };
 
         #endregion
 

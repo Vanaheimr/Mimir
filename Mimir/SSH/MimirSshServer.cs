@@ -104,6 +104,18 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public Boolean                     Sftp                 { get; init; } = true;
 
         /// <summary>
+        /// The replication, whose journal the sync subsystem serves as its
+        /// feed; null where this server keeps none.
+        /// </summary>
+        public Replicator?                 Replication          { get; init; }
+
+        /// <summary>
+        /// Whether every login with a key or one-time passwords gets the sync
+        /// subsystem, <c>mimir-sync@graphdefined.com</c> - the default.
+        /// </summary>
+        public Boolean                     Sync                 { get; init; } = true;
+
+        /// <summary>
         /// Where it says what it does.
         /// </summary>
         public ILogger                     Logger               { get; init; } = NullLogger.Instance;
@@ -172,7 +184,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public String?         Key            { get; }
 
         /// <summary>
-        /// What it is: "shell" for the command line, "sftp" for the files.
+        /// What it is: "shell" for the command line, "sftp" for the files,
+        /// "sync" for a sync client.
         /// </summary>
         public String          Kind           { get; }
 
@@ -293,6 +306,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private readonly ConcurrentDictionary<Int32, MimirSshSession>  sessions = new();
         private          Int32                                         lastId;
         private          SshServer?                                    sshServer;
+        private readonly MimirSyncSubsystem?                           sync;
 
         #endregion
 
@@ -327,6 +341,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public IReadOnlyList<MimirSshSession> Sessions
             => [ .. sessions.Values.OrderBy(session => session.Id) ];
 
+        /// <summary>
+        /// The sync subsystem, where it is served.
+        /// </summary>
+        public MimirSyncSubsystem?    SyncSubsystem
+            => sync;
+
         #endregion
 
         #region Constructor(s)
@@ -336,6 +356,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             this.Options        = Options;
             this.HostPublicKey  = SshPublicKey.FromHostKey(Options.HostKey);
+            this.sync           = Options.Sync
+                                      ? new MimirSyncSubsystem(Options.FileSystem, Options.Replication, Options.Logger)
+                                      : null;
 
         }
 
@@ -359,6 +382,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                  AuthorizeSession     = server.AuthorizeSession,
                                  ShellHandler         = Options.ShellHandler is not null ? server.ServeShellAsync : null,
                                  SftpSessions         = Options.Sftp ? server.OpenSftpAsync : null,
+                                 Subsystems           = Options.Sync ? server.OpenSubsystemAsync : null,
                                  AuditSink            = new DelegateAuditSink(server.Audited),
                                  ShutdownGracePeriod  = Options.ShutdownGracePeriod,
                                  Limits               = Options.Limits
@@ -454,7 +478,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private ValueTask<String?> AuthorizeSession(SshSessionInfo     Session,
                                                     CancellationToken  CancellationToken)
 
-            => ValueTask.FromResult(Options.Sftp
+            => ValueTask.FromResult(Options.Sftp || Options.Sync
                                         ? WhyNotSignedIn(Session.Username.ToString(), Session.Method, Session.PublicKeyBlob)
                                         : WhyNotShell   (Session.Username.ToString(), Session.Method, Session.PublicKeyBlob));
 
@@ -563,6 +587,55 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             {
                 sessions.TryRemove(session.Id, out _);
             }
+
+        }
+
+        #endregion
+
+        #region (private) OpenSubsystemAsync(Info, Name, CancellationToken)
+
+        /// <summary>
+        /// The sync subsystem, <c>mimir-sync@graphdefined.com</c>: a session of
+        /// its own - listed, and ended, as the shells and SFTP are.
+        /// </summary>
+        private ValueTask<SshSubsystemHandler?> OpenSubsystemAsync(SshSessionInfo     Info,
+                                                                   String             Name,
+                                                                   CancellationToken  CancellationToken)
+        {
+
+            if (Name != SyncProtocol.SyncWire.Subsystem || sync is null)
+                return ValueTask.FromResult<SshSubsystemHandler?>(null);
+
+            var login = Info.Username.ToString();
+
+            if (WhyNotSignedIn(login, Info.Method, Info.PublicKeyBlob) is String reason)
+            {
+                Options.Logger.Log(LogLevel.Info, $"Refused the sync subsystem to '{login}': {reason}.");
+                return ValueTask.FromResult<SshSubsystemHandler?>(null);
+            }
+
+            return ValueTask.FromResult<SshSubsystemHandler?>(async (context, token) => {
+
+                var session = new MimirSshSession(Interlocked.Increment(ref lastId), Info, "sync");
+
+                sessions[session.Id] = session;
+
+                using var linked  = CancellationTokenSource.CreateLinkedTokenSource(token, session.Ending);
+
+                // The channel goes on until the client closes it: ended here,
+                // it is closed from here - with why.
+                using var ended   = session.Ending.Register(() => _ = sync.EndAsync(Info, session.EndedBecause ?? "The session was ended."));
+
+                try
+                {
+                    await sync.Handler(context, linked.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    sessions.TryRemove(session.Id, out _);
+                }
+
+            });
 
         }
 

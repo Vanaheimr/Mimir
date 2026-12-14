@@ -3,7 +3,8 @@
   <!--
     The library of Mimir's sync clients: a folder on a computer kept alike
     with a folder on the servers, going to another server when its own is
-    down. It needs nothing of the server - no Hermod, no Styx - so that the
+    down. It needs nothing of the server - no Hermod, no Styx, no SSH: a
+    program that syncs over SSH hands it the channel - so that the
     clients for Windows, macOS and Linux carry nothing they do not use.
   -->
 
@@ -15,6 +16,11 @@
     <RootNamespace>org.GraphDefined.Vanaheimr.Mimir.SyncClient</RootNamespace>
     <AssemblyName>org.GraphDefined.Vanaheimr.Mimir.SyncClient</AssemblyName>
   </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The messages of the sync subsystem over SSH (Protocol/SyncWire.cs). -->
+    <PackageReference Include="System.Formats.Cbor" Version="11.0.0" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="org.GraphDefined.Vanaheimr.Mimir.Tests" />

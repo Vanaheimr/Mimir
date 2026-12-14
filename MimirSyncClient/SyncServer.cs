@@ -20,10 +20,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
 {
 
     /// <summary>
-    /// One of the servers a client may go to.
+    /// One of the servers a client may go to: over HTTPS, or over the sync
+    /// subsystem of its SSH.
     /// </summary>
-    /// <param name="Url">Where it is: http(s)://host:port/.</param>
-    /// <param name="Certificate">For a certificate of its own, which nobody vouches for: its SHA-256, as 64 hex digits, to trust exactly that one.</param>
+    /// <param name="Url">Where it is: http(s)://host:port/, or ssh://host:port/.</param>
+    /// <param name="Certificate">Over HTTPS, for a certificate of its own, which nobody vouches for: its SHA-256, as 64 hex digits, to trust exactly that one. Over SSH, the SHA-256 fingerprint of its host key, as ssh shows it: "SHA256:..." - the one key it is taken with.</param>
     /// <param name="Name">What it is called among the servers.</param>
     public sealed record SyncServer(Uri      Url,
                                     String?  Certificate  = null,
@@ -31,28 +32,96 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
     {
 
         /// <summary>
+        /// The port of SSH where an ssh:// URL names none.
+        /// </summary>
+        public const Int32 DefaultSshPort = 22;
+
+        /// <summary>
         /// Its URL, ending in '/', so that what is relative to it stays below it.
         /// </summary>
         public Uri Url { get; } = Normalize(Url);
 
         /// <summary>
-        /// The SHA-256 of its certificate, in lower case.
+        /// Whether it is reached over SSH, by its sync subsystem.
         /// </summary>
-        public String? Certificate { get; } = Certificate?.Replace(":", "").Trim().ToLowerInvariant() is { Length: > 0 } pin
-                                                  ? pin.Length == 64 && pin.All(Char.IsAsciiHexDigitLower)
-                                                        ? pin
-                                                        : throw new ArgumentException($"'{Certificate}' is no SHA-256 of a certificate: 64 hex digits.", nameof(Certificate))
-                                                  : null;
+        public Boolean IsSsh
+            => Url.Scheme == "ssh";
+
+        /// <summary>
+        /// Over HTTPS, the SHA-256 of its certificate, in lower case; over SSH,
+        /// the fingerprint of its host key: "SHA256:...".
+        /// </summary>
+        public String? Certificate { get; } = Pin(Normalize(Url), Certificate);
+
+        /// <summary>
+        /// The SHA-256 fingerprint of its host key, where it is reached over
+        /// SSH and the key is known: "SHA256:...".
+        /// </summary>
+        public String? HostKey
+            => IsSsh ? Certificate : null;
+
+        /// <summary>
+        /// The host it is reached at.
+        /// </summary>
+        public String  Host
+            => Url.IdnHost;
+
+        /// <summary>
+        /// The port it is reached at.
+        /// </summary>
+        public Int32   Port
+            => Url.IsDefaultPort || Url.Port < 0
+                   ? IsSsh ? DefaultSshPort : Url.Port
+                   : Url.Port;
 
         private static Uri Normalize(Uri Url)
         {
 
-            if (!Url.IsAbsoluteUri || (Url.Scheme != Uri.UriSchemeHttps && Url.Scheme != Uri.UriSchemeHttp))
-                throw new ArgumentException($"'{Url}' is no http(s) URL of a server.", nameof(Url));
+            if (!Url.IsAbsoluteUri || (Url.Scheme != Uri.UriSchemeHttps && Url.Scheme != Uri.UriSchemeHttp && Url.Scheme != "ssh"))
+                throw new ArgumentException($"'{Url}' is no http(s) or ssh URL of a server.", nameof(Url));
+
+            if (Url.Scheme == "ssh")
+            {
+
+                if (Url.UserInfo.Length > 0 || Url.AbsolutePath.Trim('/').Length > 0 || Url.Query.Length > 0)
+                    throw new ArgumentException($"'{Url}' is no ssh URL of a server: ssh://host:port - without a login, a path or a query.", nameof(Url));
+
+                return new Uri($"ssh://{Url.Authority}/");
+
+            }
 
             var text = Url.GetLeftPart(UriPartial.Path);
 
             return new Uri(text.EndsWith('/') ? text : text + "/");
+
+        }
+
+        private static String? Pin(Uri      Url,
+                                   String?  Certificate)
+        {
+
+            var text = Certificate?.Trim();
+
+            if (String.IsNullOrEmpty(text))
+                return null;
+
+            if (Url.Scheme == "ssh")
+            {
+
+                if (text.StartsWith("SHA256:", StringComparison.OrdinalIgnoreCase) &&
+                    text.Length == 7 + 43 &&
+                    text[7..].All(c => Char.IsAsciiLetterOrDigit(c) || c is '+' or '/'))
+                    return "SHA256:" + text[7..];
+
+                throw new ArgumentException($"'{Certificate}' is no fingerprint of a host key: SHA256:... as ssh shows it, 43 characters after the colon.", nameof(Certificate));
+
+            }
+
+            var pin = text.Replace(":", "").ToLowerInvariant();
+
+            return pin.Length == 64 && pin.All(Char.IsAsciiHexDigitLower)
+                       ? pin
+                       : throw new ArgumentException($"'{Certificate}' is no SHA-256 of a certificate: 64 hex digits.", nameof(Certificate));
 
         }
 

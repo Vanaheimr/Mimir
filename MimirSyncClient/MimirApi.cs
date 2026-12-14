@@ -24,6 +24,10 @@ using System.Globalization;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 
+using org.GraphDefined.Vanaheimr.Mimir.SyncProtocol;
+
+using static org.GraphDefined.Vanaheimr.Mimir.SyncProtocol.SyncWire;
+
 #endregion
 
 namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
@@ -101,8 +105,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
 
 
     /// <summary>
-    /// Mimir's HTTP API, as far as a sync client needs it - each request to
-    /// the first server of the pool that is up.
+    /// Mimir's API, as far as a sync client needs it - each request to the
+    /// first server of the pool that is up: over HTTP, or over the sync
+    /// subsystem of its SSH, which answers alike.
     /// </summary>
     public sealed class MimirApi(ServerPool Servers)
     {
@@ -150,7 +155,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                  CancellationToken          CancellationToken  = default)
         {
 
-            var (server, response) = await Servers.SendAsync(server => {
+            var (server, response, ssh) = await SendAsync(server => {
 
                                                                  var query = new List<String> { $"max={Max}" };
 
@@ -166,8 +171,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                                  return new HttpRequestMessage(HttpMethod.Get, "api/v1/sync?" + String.Join("&", query));
 
                                                              },
+                                                             async connection => FeedOf(connection.Server,
+                                                                                        await connection.RequestAsync("feed",
+                                                                                                                      [
+                                                                                                                          Pair("since",  CursorOf(connection.Server)),
+                                                                                                                          Pair("path",   Path),
+                                                                                                                          Pair("wait",   Wait > TimeSpan.Zero ? (Int64) Math.Ceiling(Wait.TotalSeconds) : null),
+                                                                                                                          Pair("max",    (Int64) Max)
+                                                                                                                      ],
+                                                                                                                      Servers.RequestTimeout + Wait,
+                                                                                                                      CancellationToken: CancellationToken).ConfigureAwait(false)),
                                                              Wait:               Wait,
                                                              CancellationToken:  CancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+                return ssh!;
 
             using var json = await ReadJSONAsync(server, response, CancellationToken).ConfigureAwait(false);
 
@@ -196,8 +214,23 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                                                  CancellationToken  CancellationToken = default)
         {
 
-            var (server, response) = await Servers.SendAsync(_ => new HttpRequestMessage(HttpMethod.Get, Route("sync/state", Path)),
-                                                             CancellationToken: CancellationToken).ConfigureAwait(false);
+            var (server, response, ssh) = await SendAsync(_ => new HttpRequestMessage(HttpMethod.Get, Route("sync/state", Path)),
+                                                          async connection => {
+                                                              try
+                                                              {
+                                                                  return StateOf(Map(await connection.RequestAsync("state", [ Pair("path", Path) ], Servers.RequestTimeout,
+                                                                                                                   CancellationToken: CancellationToken).ConfigureAwait(false), "state")
+                                                                                 ?? throw new FormatException("The answer has no 'state'."));
+                                                              }
+                                                              catch (MimirApiException e) when (e.Status == HttpStatusCode.NotFound)
+                                                              {
+                                                                  return null;
+                                                              }
+                                                          },
+                                                          CancellationToken: CancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+                return (server, ssh);
 
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
@@ -221,8 +254,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         public async Task<IReadOnlyList<SyncServer>> GetServersAsync(CancellationToken CancellationToken = default)
         {
 
-            var (server, response) = await Servers.SendAsync(_ => new HttpRequestMessage(HttpMethod.Get, "api/v1/sync/servers"),
-                                                             CancellationToken: CancellationToken).ConfigureAwait(false);
+            var (server, response, ssh) = await SendAsync(_ => new HttpRequestMessage(HttpMethod.Get, "api/v1/sync/servers"),
+                                                          async connection => ServersOf(await connection.RequestAsync("servers", [], Servers.RequestTimeout,
+                                                                                                                      CancellationToken: CancellationToken).ConfigureAwait(false)),
+                                                          CancellationToken: CancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+                return ssh!;
 
             using var json = await ReadJSONAsync(server, response, CancellationToken).ConfigureAwait(false);
 
@@ -260,9 +298,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                     CancellationToken  CancellationToken = default)
         {
 
-            var (server, response) = await Servers.SendAsync(_ => new HttpRequestMessage(HttpMethod.Get, Route("files", Path)),
-                                                             HttpCompletionOption.ResponseHeadersRead,
-                                                             CancellationToken: CancellationToken).ConfigureAwait(false);
+            var (server, response, ssh) = await SendAsync(_ => new HttpRequestMessage(HttpMethod.Get, Route("files", Path)),
+                                                          connection => DownloadOverSshAsync(connection, Path, Target, CancellationToken),
+                                                          HttpCompletionOption.ResponseHeadersRead,
+                                                          CancellationToken: CancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+                return ssh!;
 
             using (response)
             {
@@ -339,7 +381,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
             if (Length >= PiecesFrom)
                 return await UploadInPiecesAsync(Path, Source, Length, Sha256, Modified, IfMatch, OnlyIfNew, CancellationToken).ConfigureAwait(false);
 
-            var (server, response) = await Servers.SendAsync(_ => {
+            var (server, response, ssh) = await SendAsync(_ => {
 
                                                                  var request = new HttpRequestMessage(HttpMethod.Put, Route("files", Path)) {
                                                                                    Content = new StreamContent(new PieceStream(Source, 0, Length))
@@ -354,7 +396,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                                  return request;
 
                                                              },
+                                                             connection => UploadOverSshAsync(connection, Path, Source, Length, Sha256, Modified, IfMatch, OnlyIfNew, CancellationToken),
                                                              CancellationToken: CancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+                return (server, ssh!);
 
             using var json = await ReadJSONAsync(server, response, CancellationToken).ConfigureAwait(false);
 
@@ -384,14 +430,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                      ["modified"]  = Time(Modified)
                                                  });
 
-            var (server, response) = await Servers.SendAsync(_ => {
+            var (server, response, ssh) = await SendAsync(_ => {
                                                                  var request = new HttpRequestMessage(HttpMethod.Post, "api/v1/uploads") {
                                                                                    Content = new StringContent(begin, Encoding.UTF8, "application/json")
                                                                                };
                                                                  Preconditions(request, IfMatch, OnlyIfNew);
                                                                  return request;
                                                              },
+                                                             // Over SSH, a big file goes as a small one does.
+                                                             connection => UploadOverSshAsync(connection, Path, Source, Length, Sha256, Modified, IfMatch, OnlyIfNew, CancellationToken),
                                                              CancellationToken: CancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+                return (server, ssh!);
 
             String location;
 
@@ -475,8 +526,23 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                      CancellationToken  CancellationToken = default)
         {
 
-            var (server, response) = await Servers.SendAsync(_ => new HttpRequestMessage(HttpMethod.Post, Route("folders", Path)),
-                                                             CancellationToken: CancellationToken).ConfigureAwait(false);
+            var (server, response, ssh) = await SendAsync(_ => new HttpRequestMessage(HttpMethod.Post, Route("folders", Path)),
+                                                          async connection => {
+                                                              try
+                                                              {
+                                                                  await connection.RequestAsync("mkdir", [ Pair("path", Path) ], Servers.RequestTimeout,
+                                                                                                CancellationToken: CancellationToken).ConfigureAwait(false);
+                                                                  return true;
+                                                              }
+                                                              catch (MimirApiException e) when (e.Status == HttpStatusCode.Conflict && e.Error == "AlreadyExists")
+                                                              {
+                                                                  return false;
+                                                              }
+                                                          },
+                                                          CancellationToken: CancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+                return ssh;
 
             using (response)
             {
@@ -505,12 +571,27 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                CancellationToken  CancellationToken = default)
         {
 
-            var (server, response) = await Servers.SendAsync(_ => {
+            var (server, response, ssh) = await SendAsync(_ => {
                                                                  var request = new HttpRequestMessage(HttpMethod.Delete, Route("files", Path));
                                                                  Preconditions(request, IfMatch, OnlyIfNew: false);
                                                                  return request;
                                                              },
+                                                             async connection => {
+                                                                 try
+                                                                 {
+                                                                     await connection.RequestAsync("delete", [ Pair("path", Path), Pair("ifMatch", IfMatch) ], Servers.RequestTimeout,
+                                                                                                   CancellationToken: CancellationToken).ConfigureAwait(false);
+                                                                     return true;
+                                                                 }
+                                                                 catch (MimirApiException e) when (e.Status == HttpStatusCode.NotFound)
+                                                                 {
+                                                                     return false;
+                                                                 }
+                                                             },
                                                              CancellationToken: CancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+                return ssh;
 
             using (response)
             {
@@ -542,18 +623,183 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
 
             var body = JsonSerializer.Serialize(new Dictionary<String, Object> { ["from"] = From, ["to"] = To, ["overwrite"] = false });
 
-            var (server, response) = await Servers.SendAsync(_ => {
+            var (server, response, ssh) = await SendAsync(_ => {
                                                                  var request = new HttpRequestMessage(HttpMethod.Post, "api/v1/move") {
                                                                                    Content = new StringContent(body, Encoding.UTF8, "application/json")
                                                                                };
                                                                  Preconditions(request, IfMatch, OnlyIfNew: false);
                                                                  return request;
                                                              },
+                                                             async connection => EntryOf(Map(await connection.RequestAsync("move",
+                                                                                                                           [ Pair("from", From), Pair("to", To), Pair("ifMatch", IfMatch), Pair("overwrite", false) ],
+                                                                                                                           Servers.RequestTimeout,
+                                                                                                                           CancellationToken: CancellationToken).ConfigureAwait(false), "entry")
+                                                                                         ?? throw new FormatException("The answer has no 'entry'.")),
                                                              CancellationToken: CancellationToken).ConfigureAwait(false);
+
+            if (response is null)
+                return ssh!;
 
             using var json = await ReadJSONAsync(server, response, CancellationToken).ConfigureAwait(false);
 
             return EntryOf(json.RootElement);
+
+        }
+
+        #endregion
+
+
+        #region (private) SendAsync(Http, Ssh, Completion, Wait, CancellationToken)
+
+        /// <summary>
+        /// A request to the first server that is up: over HTTP, its answer to
+        /// be read - over SSH, what came of it, the answer read already.
+        /// </summary>
+        /// <param name="Http">Makes the HTTP request for a server.</param>
+        /// <param name="Ssh">Does it over the sync subsystem.</param>
+        /// <param name="Completion">Whether the HTTP answer is read whole, or its headers only.</param>
+        /// <param name="Wait">How long the server is asked to wait, beyond the timeout.</param>
+        /// <param name="CancellationToken">Stops it all.</param>
+        /// <returns>The server, and the HTTP answer - null over SSH - or what came over SSH.</returns>
+        private Task<(SyncServer Server, HttpResponseMessage? Response, T? Result)> SendAsync<T>(Func<SyncServer, HttpRequestMessage>  Http,
+                                                                                                 Func<SyncConnection, Task<T>>         Ssh,
+                                                                                                 HttpCompletionOption                  Completion         = HttpCompletionOption.ResponseContentRead,
+                                                                                                 TimeSpan                              Wait               = default,
+                                                                                                 CancellationToken                     CancellationToken  = default)
+
+            => Servers.UseAsync<(SyncServer, HttpResponseMessage?, T?)>(async server => {
+
+                   if (!server.IsSsh)
+                       return (server, await Servers.SendToServerAsync(server, () => Http(server), Completion, Wait, CancellationToken).ConfigureAwait(false), default);
+
+                   var connection = await Servers.ConnectionOfAsync(server, CancellationToken).ConfigureAwait(false);
+
+                   try
+                   {
+                       return (server, null, await Ssh(connection).ConfigureAwait(false));
+                   }
+                   catch (Exception e) when (e is FormatException or InvalidCastException)
+                   {
+                       throw new MimirApiException(HttpStatusCode.BadGateway, null, $"{server} answered what is no answer of {SyncWire.Subprotocol}: {e.Message}");
+                   }
+
+               },
+               CancellationToken);
+
+        #endregion
+
+        #region (private) DownloadOverSshAsync(...) / UploadOverSshAsync(...)
+
+        private async Task<Downloaded> DownloadOverSshAsync(SyncConnection     Connection,
+                                                            String             Path,
+                                                            String             Target,
+                                                            CancellationToken  CancellationToken)
+        {
+
+            using var hash  = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            var length      = 0L;
+
+            await using var target = new FileStream(Target, FileMode.Create, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous);
+
+            var result = await Connection.RequestAsync("get",
+                                                       [ Pair("path", Path) ],
+                                                       Servers.RequestTimeout,
+                                                       async piece => {
+                                                           hash.AppendData(piece);
+                                                           await target.WriteAsync(piece, CancellationToken).ConfigureAwait(false);
+                                                           length += piece.Length;
+                                                       },
+                                                       CancellationToken).ConfigureAwait(false);
+
+            if (Number(result, "length") is Int64 told && told != length)
+                throw new ServerFailedException(Connection.Server, $"The download of '{Path}' broke off: {length} of its {told} bytes came.");
+
+            return new Downloaded(Connection.Server, length, Convert.ToHexStringLower(hash.GetHashAndReset()), Text(result, "etag"));
+
+        }
+
+        private async Task<RemoteEntry> UploadOverSshAsync(SyncConnection     Connection,
+                                                           String             Path,
+                                                           String             Source,
+                                                           Int64              Length,
+                                                           String             Sha256,
+                                                           DateTimeOffset     Modified,
+                                                           String?            IfMatch,
+                                                           Boolean            OnlyIfNew,
+                                                           CancellationToken  CancellationToken)
+
+            => EntryOf(Map(await Connection.PutAsync([
+                                                         Pair("path",       Path),
+                                                         Pair("length",     Length),
+                                                         Pair("sha256",     Convert.FromHexString(Sha256)),
+                                                         Pair("modified",   Modified),
+                                                         Pair("ifMatch",    IfMatch),
+                                                         Pair("onlyIfNew",  OnlyIfNew ? true : null)
+                                                     ],
+                                                     Source,
+                                                     Length,
+                                                     Servers.RequestTimeout,
+                                                     CancellationToken).ConfigureAwait(false), "entry")
+                           ?? throw new FormatException("The answer has no 'entry'."));
+
+        #endregion
+
+        #region (private static) FeedOf(Server, Result) / StateOf(Map) / EntryOf(Map) / ServersOf(Result)
+
+        private static FeedPage FeedOf(SyncServer                   Server,
+                                       Dictionary<String, Object?>  Result)
+
+            => new (Server,
+                    Text(Result, "node")   ?? throw new FormatException("The answer has no 'node'."),
+                    Text(Result, "cursor") ?? throw new FormatException("The answer has no 'cursor'."),
+                    Flag(Result, "reset"),
+                    Flag(Result, "more"),
+                    [ .. List(Result, "places").Cast<Dictionary<String, Object?>>().Select(place => new RemotePlace(Text(place, "path") ?? throw new FormatException("A place has no 'path'."),
+                                                                                                                    Flag(place, "canWrite"))) ],
+                    [ .. List(Result, "states").Cast<Dictionary<String, Object?>>().Select(StateOf) ]);
+
+        private static RemoteState StateOf(Dictionary<String, Object?> State)
+
+            => new (Text(State, "path") ?? throw new FormatException("A state has no 'path'."),
+                    Text(State, "type") == "directory",
+                    Flag(State, "deleted"),
+                    Number(State, "size") ?? 0,
+                    SyncWire.Time(State, "modified"),
+                    SyncWire.Bytes(State, "sha256") is Byte[] sha256 ? Convert.ToHexStringLower(sha256) : null,
+                    Text(State, "etag"),
+                    Map(State, "version") is Dictionary<String, Object?> version
+                        ? SyncVersion.Of(version.Select(counter => new KeyValuePair<String, Int64>(counter.Key, Number(version, counter.Key) ?? 0)))
+                        : SyncVersion.Empty);
+
+        private static RemoteEntry EntryOf(Dictionary<String, Object?> Entry)
+
+            => new (Text(Entry, "path") ?? throw new FormatException("An entry has no 'path'."),
+                    Text(Entry, "type") is not "file",
+                    Number(Entry, "size") ?? 0,
+                    SyncWire.Time(Entry, "modified") ?? DateTimeOffset.MinValue,
+                    Text(Entry, "etag"),
+                    SyncWire.Bytes(Entry, "sha256") is Byte[] sha256 ? Convert.ToHexStringLower(sha256) : null);
+
+        private static IReadOnlyList<SyncServer> ServersOf(Dictionary<String, Object?> Result)
+        {
+
+            var servers = new List<SyncServer>();
+
+            foreach (var item in List(Result, "servers").OfType<Dictionary<String, Object?>>())
+            {
+                try
+                {
+                    servers.Add(new SyncServer(new Uri(Text(item, "url") ?? ""),
+                                               Text(item, "certificate"),
+                                               Text(item, "name")));
+                }
+                catch (Exception e) when (e is ArgumentException or UriFormatException)
+                {
+                    // A server no client can go to: passed over.
+                }
+            }
+
+            return servers;
 
         }
 
