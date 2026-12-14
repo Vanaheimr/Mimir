@@ -147,7 +147,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             return JSONResponse(Request,
                                 HTTPStatusCode.OK,
-                                SessionJSON(account, session),
+                                await SessionJSON(account, session, Request.CancellationToken).ConfigureAwait(false),
                                 response => response.SetCookie = HTTPCookies.Create(SessionCookie(session.Token, Options.SessionMaxAge)));
 
         }
@@ -160,18 +160,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                     Authenticated  Who)
         {
 
-            var json = SessionJSON(Who.Account, Who.Session);
-
-            // What the login may keep in /home, and keeps - for the frontend's
-            // bar, and for a sync client that wants to know before it uploads.
-            var (quota, used) = await FileSystem.For(Who.Account).QuotaAsync(Request.CancellationToken).ConfigureAwait(false);
-
-            json["quota"] = new JObject(
-                                new JProperty("limit",  quota is Int64 limit ? limit : null),
-                                new JProperty("used",   used)
-                            );
-
-            return JSONResponse(Request, HTTPStatusCode.OK, json);
+            return JSONResponse(Request,
+                                HTTPStatusCode.OK,
+                                await SessionJSON(Who.Account, Who.Session, Request.CancellationToken).ConfigureAwait(false));
 
         }
 
@@ -403,8 +394,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #region (private) SessionJSON(Account, Session)
 
-        private JObject SessionJSON(Account   Account,
-                                    Session?  Session)
+        /// <summary>
+        /// Who is signed in - as the sign-in answers it, and GET /api/v1/session.
+        /// </summary>
+        private async Task<JObject> SessionJSON(Account            Account,
+                                                Session?           Session,
+                                                CancellationToken  CancellationToken)
         {
 
             var json = new JObject(
@@ -415,6 +410,15 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             if (Session is not null)
                 json["expires"] = Sessions.Expires(Session).ToString("o");
+
+            // What the login may keep in /home, and keeps - for the frontend's
+            // bar, and for a sync client that wants to know before it uploads.
+            var (quota, used) = await FileSystem.For(Account).QuotaAsync(CancellationToken).ConfigureAwait(false);
+
+            json["quota"] = new JObject(
+                                new JProperty("limit",  quota is Int64 limit ? limit : null),
+                                new JProperty("used",   used)
+                            );
 
             return json;
 

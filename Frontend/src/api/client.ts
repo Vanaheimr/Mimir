@@ -18,6 +18,14 @@ export interface SessionInfo {
     via:       'session' | 'basic';
     /** When the session ends unless it is used before. */
     expires?:  string;
+    /** How much the login may keep in its private directory - limit null for no quota - and keeps. */
+    quota?:    Quota;
+}
+
+/** A login's quota, in bytes. */
+export interface Quota {
+    limit:  number | null;
+    used:   number;
 }
 
 /** What is at a path of the virtual file system. */
@@ -37,6 +45,21 @@ export interface Entry {
     size?:      number;
     /** Files only: what If-Match and If-None-Match compare. */
     etag?:      string;
+    /** Files only, where the server knows it: the SHA-256, as 64 hex digits. */
+    sha256?:    string;
+}
+
+/** One change on the server, as GET /api/v1/changes and its stream tell it. */
+export interface Change {
+    type:    'created' | 'changed' | 'removed' | 'moved' | 'rescan';
+    path:    string;
+    /** Moves only: where it was. */
+    from?:   string;
+    /** What is there now; not for removed and rescan. */
+    entry?:  Entry;
+    /** Who changed it. */
+    login?:  string;
+    time:    string;
 }
 
 /** GET /api/v1/list/{path}: the entry, and for a directory what is in it. */
@@ -225,6 +248,10 @@ export const api = {
 
     signOut:       (): Promise<void> =>
                        request('DELETE', '/session'),
+
+    /** The changes as Server-Sent Events, for an EventSource. */
+    changesStreamURL: (): string =>
+                       config.apiBase + '/changes/stream',
 
     list:          (path: string): Promise<Listing> =>
                        request('GET', '/list' + encodePath(path)),

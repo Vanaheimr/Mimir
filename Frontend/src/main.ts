@@ -6,7 +6,10 @@ import '@fortawesome/fontawesome-free/css/fontawesome.css';
 import '@fortawesome/fontawesome-free/css/solid.css';
 import '@fortawesome/fontawesome-free/css/regular.css';
 
+import { changes } from './changes/feed.ts';
+import { quotaShare, touchesHome } from './changes/logic.ts';
 import { config } from './config.ts';
+import { formatBytes } from './format.ts';
 import { html, must, render } from './html.ts';
 import { Router, type Page } from './router.ts';
 import { session, signInURL } from './session.ts';
@@ -60,19 +63,43 @@ const router = new Router({
 });
 
 
-// Who is signed in, and signing out - top right.
+// Who is signed in, how much of its quota it uses, and signing out - top right.
 const user = must<HTMLElement>(root, '.user');
+
+let stopChanges:   (() => void) | null = null;
+let quotaTimer:    ReturnType<typeof setTimeout> | null = null;
 
 session.subscribe(current => {
 
     user.hidden = current === null;
 
     if (current === null) {
+        stopChanges?.();
+        stopChanges = null;
         user.replaceChildren();
         return;
     }
 
+    // The quota moves with every change in /home - from this page or any
+    // other client. Asked again a moment after the last one.
+    stopChanges ??= changes.subscribe(changed => {
+        if (session.current?.quota?.limit != null && changed.some(touchesHome)) {
+            if (quotaTimer !== null)
+                clearTimeout(quotaTimer);
+            quotaTimer = setTimeout(() => { quotaTimer = null; void session.refresh().catch(() => null); }, 1000);
+        }
+    });
+
+    const quota  = current.quota;
+    const share  = quota?.limit != null ? quotaShare(quota.used, quota.limit) : null;
+
     render(user, html`
+        ${quota?.limit != null && share !== null ? html`
+            <span class="quota${share >= 1 ? ' full' : share >= 0.9 ? ' nearly-full' : ''}"
+                  title="${formatBytes(quota.used)} of ${formatBytes(quota.limit)} used in /home${share >= 1 ? ' - full: nothing more fits' : ''}">
+                <meter min="0" max="1" low="0.75" high="0.9" optimum="0" value="${Math.min(share, 1)}" aria-label="Quota used"></meter>
+                <span class="quota-text">${formatBytes(quota.used)} / ${formatBytes(quota.limit)}</span>
+            </span>` : ''}
         <a class="nav-link" href="/shares" title="The links you shared"><i class="fa-solid fa-share-nodes" aria-hidden="true"></i> Shared links</a>
         <span class="user-name" title="${current.login}${current.groups.length > 0 ? ' - in ' + current.groups.join(', ') : ''}">
             <i class="fa-solid fa-user" aria-hidden="true"></i> ${current.login}

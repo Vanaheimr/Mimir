@@ -318,6 +318,24 @@ code {
     }
 }
 
+.topbar .quota {
+    display:      flex;
+    align-items:  center;
+    gap:          0.4rem;
+    color:        var(--muted);
+    font-size:    0.85rem;
+
+    meter {
+        width:   6rem;
+        height:  0.6rem;
+    }
+
+    &.full .quota-text {
+        color:        var(--error);
+        font-weight:  600;
+    }
+}
+
 .dev-badge + .user {
     margin-left: 0;
 }
@@ -578,6 +596,10 @@ code {
         .icon-button {
             width: 1.85rem;
         }
+    }
+
+    .topbar .quota .quota-text {
+        display: none;
     }
 
     .topbar .user .user-name,

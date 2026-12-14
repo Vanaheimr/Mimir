@@ -347,9 +347,19 @@ last name ends in.
 - `/s/<token>` is the page of a link, without a login: the file to download,
   with a preview of pictures, video and sound, or the folder to look through
   — or the question for its password.
+- **Live**: what changes — in another tab, over WebDAV or SFTP, from a sync
+  client — shows up in the folder shown without a click on Refresh. The page
+  listens to `GET changes/stream` while somebody is signed in, and reads a
+  folder again a moment after the last change that touches it. It is one
+  HTTP/1.1 connection per tab; a browser allows six per server, so a seventh
+  tab of the same server waits.
+- **Quota**: where the login has one, a bar at the top shows how much of it
+  is used — yellow from 90 %, red when full — and moves with every change in
+  `/home`. An upload that does not fit is refused before it is sent.
 
-`src/browser/logic.ts`, `src/shares/logic.ts` and `src/navigation.ts` are
-pure and checked by `npm test`; so are `src/api/paths.ts` and `src/format.ts`.
+`src/browser/logic.ts`, `src/changes/logic.ts`, `src/shares/logic.ts` and
+`src/navigation.ts` are pure and checked by `npm test`; so are
+`src/api/paths.ts` and `src/format.ts`.
 
 ## Build and test
 
@@ -368,6 +378,23 @@ The first build runs `npm install` and webpack, so Node.js 22 or newer has to
 be on the PATH. `-p:SkipFrontendBuild=true` skips both and embeds whatever
 `Frontend/dist` holds; `npm run watch` in `Frontend/` together with MimirCLI's
 `--frontend <dist>` serves the frontend from disk while it is worked on.
+
+## Tested with
+
+Besides the tests above, Mimir was run on Debian 13 (WSL) against these
+clients, on 2026-12-14:
+
+| Client | What was done | Result |
+|--------|---------------|--------|
+| litmus 0.13, WebDAV | `basic`, `copymove`, `props`, `locks`, `http` | all pass but six: `propset`, `propmanyns`, `propget` and three times `owner_modify` set dead properties, which Mimir does not keep (see [WebDAV](#webdav)) |
+| rclone 1.60, WebDAV (`vendor = owncloud`) | copy up and down, check, incremental sync, move, purge; Unicode names, spaces, 20 MiB | identical, times of change kept |
+| rclone 1.60, SFTP | the same | identical, times of change kept |
+| sshfs (FUSE 3.17) | `cp`, `>>`, `sed -i`, `dd conv=notrunc`, `truncate`, `touch -d`, `mv` over a file, Unicode, `rm -r`, `df` | all as on a local disk; symbolic links and `rmdir` of a full directory refused |
+| curl | an upload in pieces cut off after 6 MiB of 20, then gone on with | complete, SHA-256 and content identical |
+
+Not run yet: Windows Explorer and macOS Finder (they need TLS with a
+certificate they trust, or Windows a registry change for Basic over plain
+HTTP), davfs2 (mounting needs root).
 
 ## License
 

@@ -1,5 +1,7 @@
 import { api, ApiError, type Entry, type Listing } from '../api/client.ts';
 import { joinPath, nameOf, parentOf, webdavAddress } from '../api/paths.ts';
+import { affects } from '../changes/logic.ts';
+import { changes } from '../changes/feed.ts';
 import { breadcrumbs, browserURL, checkName, iconFor, isFolder, pathFromBrowserURL, previewKind, sortEntries, stemLength,
          type SortDirection, type SortKey } from '../browser/logic.ts';
 import { ask, prompt } from '../dialog.ts';
@@ -53,6 +55,7 @@ class FolderView {
     private sort:               Sort           = loadSort();
     private readonly cleanups:  (() => void)[] = [];
     private dragDepth           = 0;
+    private reloadTimer:        ReturnType<typeof setTimeout> | null = null;
 
     constructor(private readonly context: PageContext) {
         this.path = pathFromBrowserURL(context.url.pathname) ?? '/';
@@ -109,6 +112,22 @@ class FolderView {
             if (!this.handleUnauthorized(error))
                 this.drawError(error);
         }
+
+    }
+
+    /**
+     * The folder read again, a moment from now: a sync client that changes
+     * a hundred files is one reload, not a hundred.
+     */
+    private reloadSoon(): void {
+
+        if (this.reloadTimer !== null)
+            clearTimeout(this.reloadTimer);
+
+        this.reloadTimer = setTimeout(() => {
+            this.reloadTimer = null;
+            void this.load();
+        }, 300);
 
     }
 
@@ -243,6 +262,18 @@ class FolderView {
             if (directory === this.path)
                 void this.load();
         }));
+
+        // What others change - in another tab, over WebDAV, from a sync
+        // client - shows up here as well, without a click on Refresh.
+        this.cleanups.push(changes.subscribe(changed => {
+            if (changed.some(change => affects(this.path, change)))
+                this.reloadSoon();
+        }));
+
+        this.cleanups.push(() => {
+            if (this.reloadTimer !== null)
+                clearTimeout(this.reloadTimer);
+        });
 
         this.wireDragAndDrop(section);
 

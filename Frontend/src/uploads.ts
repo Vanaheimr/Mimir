@@ -4,9 +4,11 @@
 
 import { api, ApiError } from './api/client.ts';
 import { joinPath } from './api/paths.ts';
+import { quotaRefusal } from './changes/logic.ts';
 import { ask } from './dialog.ts';
 import { formatBytes } from './format.ts';
 import { html, render } from './html.ts';
+import { session } from './session.ts';
 
 type State = 'waiting' | 'sending' | 'done' | 'failed' | 'cancelled' | 'skipped';
 
@@ -120,6 +122,11 @@ async function send(upload: Upload, overwrite: boolean): Promise<void> {
         if (!overwrite && await api.exists(joinPath(upload.directory, upload.file.name)))
             throw new ApiError(412, 'AlreadyExists', 'There is a file of this name already.');
 
+        const tooBig = overwrite ? null : quotaRefusal(joinPath(upload.directory, upload.file.name), upload.file.size, session.current?.quota, formatBytes);
+
+        if (tooBig !== null)
+            throw new ApiError(507, 'QuotaExceeded', tooBig);
+
         await api.upload(joinPath(upload.directory, upload.file.name), upload.file, {
             overwrite,
             signal:      upload.controller.signal,
@@ -135,6 +142,10 @@ async function send(upload: Upload, overwrite: boolean): Promise<void> {
 
         upload.state = 'done';
         upload.sent  = upload.file.size;
+
+        // The bar in the top bar, at once rather than with the next change.
+        if (session.current?.quota?.limit != null)
+            void session.refresh().catch(() => null);
 
         for (const listener of doneListeners)
             listener(upload.directory);
