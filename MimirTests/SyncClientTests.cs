@@ -424,6 +424,39 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
+        [Ignore("Known since Phase 12: an upload that no feed showed back yet, removed there before the next pass, is sent again - SyncFolder cannot tell it from an upload a failed server lost.")]
+        public async Task Sync_AFolderRemovedThere_FileFirst_IsRemovedHere()
+        {
+
+            var (first, pool, local) = Client("laptop", [ a ]);
+
+            // One pass, as one 'sync' at the prompt does - and then the program ends.
+            WriteLocal(local, Path.Combine("d2", "f.txt"), "x");
+            Assert.That((await first.SyncAsync()).Uploaded, Is.EqualTo(1));
+            await first.DisposeAsync();
+            await a.Replicator.SettleAsync();
+
+            Assert.That(await Read(a, "/home/d2/f.txt"), Is.EqualTo("x"));
+
+            var folder = new SyncFolder(new MimirApi(pool), local, "/home");
+            clients.Add(folder);
+
+            // There, as an SFTP client does it: the file, then its folder.
+            var view = a.View("alice");
+            await view.DeleteAsync(P("/home/d2/f.txt"), Recursive: false);
+            await view.DeleteAsync(P("/home/d2"), Recursive: false);
+            await a.Replicator.SettleAsync();
+
+            var report = await folder.SyncAsync();
+
+            Assert.That(report.Problems,                                  Is.Zero);
+            Assert.That(File.Exists(Path.Combine(local, "d2", "f.txt")),  Is.False, "the file is removed here");
+            Assert.That(Directory.Exists(Path.Combine(local, "d2")),      Is.False, "and its folder");
+            Assert.That(await Stat(a, "/home/d2"),                        Is.Null,  "nothing came back there");
+
+        }
+
+        [Test]
         public async Task Sync_AMoveHere_IsAMoveThere()
         {
 

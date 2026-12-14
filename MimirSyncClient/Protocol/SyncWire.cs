@@ -17,8 +17,9 @@
 
 #region Usings
 
-using System.Formats.Cbor;
 using System.Globalization;
+
+using org.GraphDefined.Vanaheimr.Illias;
 
 #endregion
 
@@ -77,83 +78,54 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncProtocol
         /// </summary>
         /// <param name="Map">Null values are left out.</param>
         public static Byte[] Encode(IEnumerable<KeyValuePair<String, Object?>> Map)
-        {
 
-            var writer = new CborWriter(CborConformanceMode.Lax, convertIndefiniteLengthEncodings: false, allowMultipleRootLevelValues: false);
+            => MapOf(Map).ToByteArray();
 
-            WriteMap(writer, Map);
+        private static CBORValue MapOf(IEnumerable<KeyValuePair<String, Object?>> Map)
 
-            return writer.Encode();
+            => CBORValue.FromMap(Map.Where (pair => pair.Value is not null).
+                                     Select(pair => new KeyValuePair<CBORValue, CBORValue>(CBORValue.FromText(pair.Key), ValueOf(pair.Value))).
+                                     ToArray());
 
-        }
+        private static CBORValue ValueOf(Object? Value)
 
-        private static void WriteMap(CborWriter                                 Writer,
-                                     IEnumerable<KeyValuePair<String, Object?>> Map)
-        {
+            => Value switch {
 
-            var present = Map.Where(pair => pair.Value is not null).ToArray();
+                   null                                             => CBORValue.Null,
+                   Boolean b                                        => CBORValue.FromBoolean(b),
+                   String s                                         => CBORValue.FromText(s),
+                   Byte[] bytes                                     => CBORValue.FromBytes(bytes),
+                   ReadOnlyMemory<Byte> memory                      => CBORValue.FromBytes(memory.ToArray()),
+                   Memory<Byte> memory                              => CBORValue.FromBytes(memory.ToArray()),
+                   Int32 i                                          => CBORValue.FromInt64(i),
+                   Int64 l                                          => CBORValue.FromInt64(l),
+                   UInt32 u                                         => CBORValue.FromUInt64(u),
+                   UInt64 ul                                        => CBORValue.FromUInt64(ul),
 
-            Writer.WriteStartMap(present.Length);
+                   DateTimeOffset time                              => CBORValue.Tagged(CBORTag.DateTimeString,
+                                                                                        CBORValue.FromText(time.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture))),
 
-            foreach (var (key, value) in present)
-            {
-                Writer.WriteTextString(key);
-                WriteValue(Writer, value);
-            }
+                   IEnumerable<KeyValuePair<String, Object?>> map   => MapOf(map),
+                   IEnumerable<KeyValuePair<String, UInt64>> counts => MapOf(counts.Select(pair => new KeyValuePair<String, Object?>(pair.Key, pair.Value))),
+                   System.Collections.IEnumerable list              => CBORValue.FromArray(list.Cast<Object?>().Select(ValueOf).ToArray()),
 
-            Writer.WriteEndMap();
+                   _ => throw new ArgumentException($"{Value.GetType().Name} has no CBOR form here.", nameof(Value))
 
-        }
-
-        private static void WriteValue(CborWriter  Writer,
-                                       Object?     Value)
-        {
-
-            switch (Value)
-            {
-
-                case null:                 Writer.WriteNull();                     break;
-                case Boolean b:            Writer.WriteBoolean(b);                 break;
-                case String s:             Writer.WriteTextString(s);              break;
-                case Byte[] bytes:         Writer.WriteByteString(bytes);          break;
-                case ReadOnlyMemory<Byte> memory: Writer.WriteByteString(memory.Span); break;
-                case Memory<Byte> memory:  Writer.WriteByteString(memory.Span);      break;
-                case Int32 i:              Writer.WriteInt64(i);                   break;
-                case Int64 l:              Writer.WriteInt64(l);                   break;
-                case UInt32 u:             Writer.WriteUInt64(u);                  break;
-                case UInt64 ul:            Writer.WriteUInt64(ul);                 break;
-
-                case DateTimeOffset time:
-                    Writer.WriteTag(CborTag.DateTimeString);
-                    Writer.WriteTextString(time.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture));
-                    break;
-
-                case IEnumerable<KeyValuePair<String, Object?>> map:
-                    WriteMap(Writer, map);
-                    break;
-
-                case IEnumerable<KeyValuePair<String, UInt64>> counters:
-                    WriteMap(Writer, counters.Select(pair => new KeyValuePair<String, Object?>(pair.Key, pair.Value)));
-                    break;
-
-                case System.Collections.IEnumerable list:
-                    var items = list.Cast<Object?>().ToArray();
-                    Writer.WriteStartArray(items.Length);
-                    foreach (var item in items)
-                        WriteValue(Writer, item);
-                    Writer.WriteEndArray();
-                    break;
-
-                default:
-                    throw new ArgumentException($"{Value.GetType().Name} has no CBOR form here.", nameof(Value));
-
-            }
-
-        }
+               };
 
         #endregion
 
         #region Decode(Bytes)
+
+        /// <summary>
+        /// How messages are read: what comes from the other side, so no deeper
+        /// than this protocol ever goes, and no key twice.
+        /// </summary>
+        private static readonly CBORReaderOptions readerOptions = new () {
+                                                                      MaxDepth            = 16,
+                                                                      DuplicateKeyPolicy  = CBORDuplicateKeyPolicy.Error,
+                                                                      UTF8Validation      = CBORUTF8Validation.Strict
+                                                                  };
 
         /// <summary>
         /// A message: a map with text keys - its values strings, numbers
@@ -163,114 +135,79 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncProtocol
         public static Dictionary<String, Object?> Decode(ReadOnlyMemory<Byte> Bytes)
         {
 
+            CBORValue message;
+
             try
             {
-
-                var reader = new CborReader(Bytes, CborConformanceMode.Lax, allowMultipleRootLevelValues: false);
-
-                if (reader.PeekState() != CborReaderState.StartMap)
-                    throw new FormatException("A message is a CBOR map.");
-
-                var map = ReadMap(reader, 0);
-
-                if (reader.BytesRemaining > 0)
-                    throw new FormatException("Something follows the map of the message.");
-
-                return map;
-
+                message = CBORValue.Parse(Bytes.Span, readerOptions);
             }
-            catch (Exception e) when (e is CborContentException or InvalidOperationException or OverflowException)
+            catch (Exception e) when (e is CBORException or OverflowException or InvalidOperationException or ArgumentException)
             {
                 throw new FormatException($"The message is no CBOR of this protocol: {e.Message}", e);
             }
 
+            if (message.Kind != CBORValueKind.Map)
+                throw new FormatException("A message is a CBOR map.");
+
+            return MapFrom(message);
+
         }
 
-        private static Dictionary<String, Object?> ReadMap(CborReader  Reader,
-                                                           Int32       Depth)
+        private static Dictionary<String, Object?> MapFrom(CBORValue Map)
         {
-
-            if (Depth > 16)
-                throw new FormatException("The message is nested too deep.");
 
             var map = new Dictionary<String, Object?>(StringComparer.Ordinal);
 
-            Reader.ReadStartMap();
-
-            while (Reader.PeekState() != CborReaderState.EndMap)
+            foreach (var (key, value) in Map.AsMap())
             {
 
-                if (Reader.PeekState() != CborReaderState.TextString)
+                if (key.Kind != CBORValueKind.TextString)
                     throw new FormatException("The keys of a map are text.");
 
-                var key = Reader.ReadTextString();
-
-                if (!map.TryAdd(key, ReadValue(Reader, Depth)))
-                    throw new FormatException($"The key '{key}' is in a map twice.");
+                if (!map.TryAdd(key.AsText(), ValueFrom(value)))
+                    throw new FormatException($"The key '{key.AsText()}' is in a map twice.");
 
             }
-
-            Reader.ReadEndMap();
 
             return map;
 
         }
 
-        private static Object? ReadValue(CborReader  Reader,
-                                         Int32       Depth)
-        {
+        private static Object? ValueFrom(CBORValue Value)
 
-            switch (Reader.PeekState())
-            {
+            => Value.Kind switch {
 
-                case CborReaderState.Null:
-                    Reader.ReadNull();
-                    return null;
+                   CBORValueKind.Null             => null,
+                   CBORValueKind.Boolean          => Value.AsBoolean(),
+                   CBORValueKind.TextString       => Value.AsText(),
+                   CBORValueKind.ByteString       => Value.AsBytes(),
 
-                case CborReaderState.Boolean:          return Reader.ReadBoolean();
-                case CborReaderState.TextString:       return Reader.ReadTextString();
-                case CborReaderState.ByteString:       return Reader.ReadByteString();
+                   CBORValueKind.UnsignedInteger  => Value.AsUInt64() is var unsigned && unsigned <= Int64.MaxValue
+                                                         ? (Object) (Int64) unsigned
+                                                         : unsigned,
 
-                case CborReaderState.UnsignedInteger:
-                    var unsigned = Reader.ReadUInt64();
-                    return unsigned <= Int64.MaxValue ? (Object) (Int64) unsigned : unsigned;
+                   CBORValueKind.NegativeInteger  => Value.TryGetInt64(out var negative)
+                                                         ? negative
+                                                         : throw new FormatException("A number is below what this protocol knows."),
 
-                case CborReaderState.NegativeInteger:  return Reader.ReadInt64();
+                   CBORValueKind.Tagged when Value.HasTag(CBORTag.DateTimeString)
+                                                  => Value.UntaggedValue.TryGetText(out var text) &&
+                                                     DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var time)
+                                                         ? time
+                                                         : throw new FormatException("A time of tag 0 is text, as RFC 3339 has it."),
 
-                case CborReaderState.Tag:
-                    var tag = Reader.PeekTag();
-                    if (tag == CborTag.DateTimeString)
-                        return Reader.ReadDateTimeOffset();
-                    if (tag == CborTag.UnixTimeSeconds)
-                        return Reader.ReadUnixTimeSeconds();
-                    Reader.ReadTag();
-                    return ReadValue(Reader, Depth);
+                   CBORValueKind.Tagged when Value.HasTag(CBORTag.EpochDateTime)
+                                                  => Value.UntaggedValue.TryGetInt64(out var seconds) && seconds >= -62135596800 && seconds <= 253402300799
+                                                         ? DateTimeOffset.FromUnixTimeSeconds(seconds)
+                                                         : throw new FormatException("A time of tag 1 is whole seconds since 1970."),
 
-                case CborReaderState.StartMap:
-                    return ReadMap(Reader, Depth + 1);
+                   CBORValueKind.Tagged           => ValueFrom(Value.UntaggedValue),
+                   CBORValueKind.Map              => MapFrom(Value),
+                   CBORValueKind.Array            => Value.AsArray().Select(ValueFrom).ToList(),
 
-                case CborReaderState.StartArray:
+                   _ => throw new FormatException($"A {Value.Kind} has no place in this protocol.")
 
-                    if (Depth > 16)
-                        throw new FormatException("The message is nested too deep.");
-
-                    var list = new List<Object?>();
-
-                    Reader.ReadStartArray();
-
-                    while (Reader.PeekState() != CborReaderState.EndArray)
-                        list.Add(ReadValue(Reader, Depth + 1));
-
-                    Reader.ReadEndArray();
-
-                    return list;
-
-                default:
-                    throw new FormatException($"A {Reader.PeekState()} has no place in this protocol.");
-
-            }
-
-        }
+               };
 
         #endregion
 

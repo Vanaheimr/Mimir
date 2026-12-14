@@ -267,6 +267,40 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
+        [Ignore("Known since Phase 12: an upload that no feed showed back yet, removed there before the next pass, is sent again - SyncFolder cannot tell it from an upload a failed server lost.")]
+        public async Task OverSsh_AFolderRemovedThere_FileFirst_IsRemovedHere()
+        {
+
+            var directory = Path.Combine(root, "client");
+            Directory.CreateDirectory(Path.Combine(directory, "d2"));
+            File.WriteAllText(Path.Combine(directory, "d2", "f.txt"), "x");
+
+            using var pool = Pool(SshServer);
+
+            // One pass, as one 'sync' at the prompt does - and then the program ends.
+            await using (var first = new SyncFolder(new MimirApi(pool), directory, "/home"))
+                Assert.That((await first.SyncAsync()).Uploaded, Is.EqualTo(1));
+
+            await a.Replicator.SettleAsync();
+
+            await using var folder = new SyncFolder(new MimirApi(pool), directory, "/home");
+
+            // There, as an SFTP client does it: the file, then its folder.
+            var view = a.View("alice");
+            await view.DeleteAsync(VirtualPath.Parse("/home/d2/f.txt"), Recursive: false);
+            await view.DeleteAsync(VirtualPath.Parse("/home/d2"),       Recursive: false);
+            await a.Replicator.SettleAsync();
+
+            var report = await folder.SyncAsync();
+
+            Assert.That(report.Problems,                                      Is.Zero);
+            Assert.That(File.Exists(Path.Combine(directory, "d2", "f.txt")),  Is.False, "the file is removed here");
+            Assert.That(Directory.Exists(Path.Combine(directory, "d2")),      Is.False, "and its folder");
+            Assert.That(async () => await view.StatAsync(VirtualPath.Parse("/home/d2")), Throws.InstanceOf<VirtualFileSystemException>(), "nothing came back there");
+
+        }
+
+        [Test]
         public async Task OverSsh_ARequest_IsRefused_AsOverHttp()
         {
 
@@ -453,6 +487,44 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
                 Assert.That(await new MimirApi(pool).GetServersAsync(), Is.Not.Empty);
                 Assert.That(ssh.Sessions.Single(session => session.Kind == "sync").Method, Is.EqualTo("keyboard-interactive"));
             }
+
+        }
+
+        [TestCase(new Byte[] { 0x80 },                                    TestName = "NotAMap")]
+        [TestCase(new Byte[] { 0xa1, 0x01, 0x01 },                        TestName = "ANumberAsKey")]
+        [TestCase(new Byte[] { 0xa2, 0x61, 0x61, 0x01, 0x61, 0x61, 0x02 }, TestName = "AKeyTwice")]
+        [TestCase(new Byte[] { 0xa0, 0x00 },                              TestName = "SomethingAfterTheMap")]
+        [TestCase(new Byte[] { 0xa1, 0x61 },                              TestName = "CutShort")]
+        [TestCase(new Byte[] { 0xa1, 0x61, 0x74, 0xc0, 0x01 },            TestName = "ATimeThatIsNoText")]
+        [TestCase(new Byte[] { 0xa1, 0x61, 0x74, 0xfb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0 }, TestName = "AFloat")]
+        [TestCase(null,                                                   TestName = "NestedTooDeep")]
+        public async Task OverSsh_AMessageThatIsNoneOfThisProtocol_ClosesTheChannel_AndNothingElse(Byte[]? Message)
+        {
+
+            // 40 lists, one in the other, in a map.
+            Message ??= [ 0xa1, 0x61, 0x61, .. Enumerable.Repeat((Byte) 0x81, 40), 0x00 ];
+
+            var closed   = new TaskCompletionSource<String>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var opener   = HermodChannel.Opener(key.Inner);
+
+            await using (var channel = await opener(SshServer, "alice", _ => Task.CompletedTask, why => closed.TrySetResult(why), default))
+            {
+
+                await channel.SendAsync(Message, default);
+
+                var why = await closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+                // Cut off for what it sent - not for anything else.
+                Assert.That(why, Does.Contain("no CBOR of this protocol").Or.Contain("A message is a CBOR map").Or.Contain("The keys of a map are text")
+                                     .Or.Contain("tag 0").Or.Contain("has no place in this protocol"));
+                TestContext.Out.WriteLine(why);
+
+            }
+
+            // The server goes on as before.
+            using var pool = Pool(SshServer);
+
+            Assert.That(await new MimirApi(pool).GetServersAsync(), Is.Not.Empty);
 
         }
 
