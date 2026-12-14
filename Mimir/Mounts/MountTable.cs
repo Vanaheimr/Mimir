@@ -174,6 +174,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region Events
+
+        /// <summary>
+        /// A mount was added, given other grants or removed - once the change
+        /// is saved. Raised outside the lock: a handler may ask this again.
+        /// </summary>
+        public event Action?         Changed;
+
+        #endregion
+
         #region Constructor(s)
 
         /// <summary>
@@ -298,19 +308,23 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (ResolvedDirectory is not null && !System.IO.Directory.Exists(ResolvedDirectory))
                 throw new ArgumentException($"There is no directory '{ResolvedDirectory}'.", nameof(Directory));
 
+            Mount mount;
+
             lock (padlock)
             {
 
                 if (Problem(mounts, Path) is String problem)
                     throw new ArgumentException(problem, nameof(Path));
 
-                var mount = new Mount(Path, Directory, [ .. Grants ?? [] ]);
+                mount = new Mount(Path, Directory, [ .. Grants ?? [] ]);
 
                 Replace([ .. mounts, mount ]);
 
-                return mount;
-
             }
+
+            Raise();
+
+            return mount;
 
         }
 
@@ -330,6 +344,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (!MountGrant.IsPrincipal(Principal, out var problem))
                 throw new ArgumentException(problem, nameof(Principal));
 
+            Mount changed;
+
             lock (padlock)
             {
 
@@ -340,13 +356,15 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 if (Access != Access.None)
                     grants.Add(new MountGrant(Principal, Access));
 
-                var changed = mount with { Grants = grants };
+                changed = mount with { Grants = grants };
 
                 Replace([ .. mounts.Where(other => other.Path != Path), changed ]);
 
-                return changed;
-
             }
+
+            Raise();
+
+            return changed;
 
         }
 
@@ -369,9 +387,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 Replace([ .. mounts.Where(mount => mount.Path != Path) ]);
 
-                return true;
-
             }
+
+            Raise();
+
+            return true;
 
         }
 
@@ -433,6 +453,31 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                                           )) ]));
 
             mounts = sorted;
+
+        }
+
+        #endregion
+
+        #region (private) Raise()
+
+        /// <summary>
+        /// Tell every handler of <see cref="Changed"/>; one that throws keeps
+        /// neither the change nor the other handlers from happening.
+        /// </summary>
+        private void Raise()
+        {
+
+            foreach (var handler in Changed?.GetInvocationList().Cast<Action>() ?? [])
+            {
+                try
+                {
+                    handler();
+                }
+                catch
+                {
+                    // The change is made and saved; a handler that failed is its own problem.
+                }
+            }
 
         }
 

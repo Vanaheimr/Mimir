@@ -27,16 +27,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 {
 
     /// <summary>
-    /// One login: its name, its password as a hash, and the groups it is in.
+    /// One login: its name, its password as a hash, the groups it is in, and
+    /// how much it may keep.
     /// </summary>
     /// <param name="Login">Its name - also the name of its private directory.</param>
     /// <param name="Password">Its password, as PBKDF2 hash; null for a login that cannot sign in with one.</param>
     /// <param name="Groups">The groups it is in, without the '@'.</param>
     /// <param name="Created">When it was made.</param>
+    /// <param name="Quota">How many bytes it may keep in its private directory; null for as many as the disk holds.</param>
     public sealed record Account(String                 Login,
                                  SecurePassword?        Password,
                                  IReadOnlyList<String>  Groups,
-                                 DateTimeOffset         Created)
+                                 DateTimeOffset         Created,
+                                 Int64?                 Quota   = null)
     {
 
         /// <summary>
@@ -75,7 +78,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private sealed record AccountRecord(String         Login,
                                             String?        Password,
                                             List<String>?  Groups,
-                                            DateTimeOffset Created);
+                                            DateTimeOffset Created,
+                                            Int64?         Quota   = null);
 
         #endregion
 
@@ -158,7 +162,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                                 ?? throw new InvalidDataException($"'{FilePath}': the password of '{record.Login}' is no PHC hash.")
                                                           : null;
 
-                           return new Account(record.Login, password, record.Groups ?? [], record.Created);
+                           if (record.Quota is < 0)
+                               throw new InvalidDataException($"'{FilePath}': the quota of '{record.Login}' is less than nothing.");
+
+                           return new Account(record.Login, password, record.Groups ?? [], record.Created, record.Quota);
 
                        }));
 
@@ -320,6 +327,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region SetQuota(Login, Quota)
+
+        /// <summary>
+        /// How many bytes the login may keep in its private directory from now
+        /// on; null for as many as the disk holds. What it keeps already stays,
+        /// also where it is more: only what would add to it is refused.
+        /// </summary>
+        public Account SetQuota(String  Login,
+                                Int64?  Quota)
+        {
+
+            if (Quota is < 0)
+                throw new ArgumentOutOfRangeException(nameof(Quota), "A quota cannot be less than nothing.");
+
+            return Change(Login, account => account with { Quota = Quota });
+
+        }
+
+        #endregion
+
         #region Remove(Login)
 
         /// <summary>
@@ -415,7 +442,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                new AccountsFile([ .. sorted.Select(account => new AccountRecord(account.Login,
                                                                                                account.Password?.ToString(),
                                                                                                [ .. account.Groups ],
-                                                                                               account.Created)) ]));
+                                                                                               account.Created,
+                                                                                               account.Quota)) ]));
 
             accounts = sorted;
 

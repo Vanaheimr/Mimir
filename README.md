@@ -60,25 +60,28 @@ file system as the login sees it, each segment percent-encoded on its own.
 |---------|--------------|
 | `GET status` | who the server is — the only request without a login |
 | `POST session` `{"login", "password"}` | signs a browser in: a session cookie, HttpOnly, SameSite=Strict, `__Host-` and Secure over TLS |
-| `GET session` / `DELETE session` | who is signed in / signing out |
-| `GET list/{path}` | the entry, and for a directory what is in it |
+| `GET session` / `DELETE session` | who is signed in, with its `"quota"` / signing out |
+| `GET list/{path}` | the entry, and for a directory what is in it; `?hashes` with the SHA-256 of every file |
 | `GET`, `HEAD files/{path}` | a file: one byte range with `Range`, `304` with `If-None-Match` or `If-Modified-Since`, `412` with `If-Match`; `?download` to save rather than show |
-| `PUT files/{path}` | upload, streamed to the disk and put in place once complete; `If-None-Match: *` only where nothing is, `If-Match` only over that version, `If-Unmodified-Since` only over a file not changed since — `412` otherwise |
-| `DELETE files/{path}` | a file or an empty directory; `?recursive` for one that is not |
+| `PUT files/{path}` | upload, streamed to the disk and put in place once complete; `If-None-Match: *` only where nothing is, `If-Match` only over that version, `If-Unmodified-Since` only over a file not changed since — `412` otherwise; `Repr-Digest` is checked |
+| `DELETE files/{path}` | a file or an empty directory; `?recursive` for one that is not; `If-Match`, `If-Unmodified-Since` |
 | `POST folders/{path}` | a new directory |
-| `POST move` `{"from", "to", "overwrite"}` | rename or move, within one mount |
+| `POST move` `{"from", "to", "overwrite"}` | rename or move, within one mount; `If-Match`, `If-Unmodified-Since` about `from` |
+| `GET changes`, `GET changes/stream` | what changed — see [Sync](#sync) |
+| `POST uploads`, `HEAD`, `GET`, `PATCH`, `DELETE uploads/{id}` | uploads in pieces — see [Sync](#sync) |
 
 A listing is `{"path": "/photos", "entry": {...}, "entries": [{...}, ...]}`,
 `entries` only for a directory and sorted by name. Every entry is
 `{"name", "path", "type", "modified", "canWrite", "canRemove"}`, a file's also
-with `"size"` and `"etag"`; `type` is `file`, `directory`, `home` (`/home`),
+with `"size"` and `"etag"`, and with `"sha256"` where Mimir knows it; `type` is `file`, `directory`, `home` (`/home`),
 `mount` (a mount point) or `virtual` (a directory of Mimir's own, such as `/`).
 Upload, new directory and move answer with the entry they made.
 
 Errors are `{"error": "NotFound", "message": "..."}` with the status code that
 fits: `400` for a path that is none, `403` for no access, `404`, `409` for what
-exists already, is missing its parent or is not empty, `503` for a mount whose
-disk is not there. Every error below `/api` is one of these — also a path
+exists already, is missing its parent or is not empty, `412` for a
+precondition that does not hold, `507` (`QuotaExceeded`) for what does not fit
+into a login's quota, `503` for a mount whose disk is not there. Every error below `/api` is one of these — also a path
 refused before Mimir reads it, such as one with an encoded `/` in a segment
 (`400`, `InvalidPath`). A move from one mount to another is `409` `CrossMount`:
 copy, then remove. Removing or moving a mount point, `/home` or a directory of
@@ -98,6 +101,78 @@ is a download.
 Sessions live in memory: a restart signs everybody out. They end after 12
 hours unused and after 30 days at the latest, and at once when their login is
 removed or gets a new password.
+
+## Sync
+
+What a sync client builds on — over the same API, with the same login.
+
+**Hashes.** The ETag stays what it was, the time of the last change and the
+length: a listing would otherwise have to read every file. Beside it Mimir
+keeps the SHA-256 of every file it writes, hashed on the way to the disk,
+and of every file it was asked to hash; it is trusted only while the file has
+the length and the time it had then. It shows as `"sha256"` in entries and
+changes, and as `Repr-Digest` (RFC 9530) on `GET`, `HEAD` and `PUT`;
+`Want-Repr-Digest: sha-256=1` or `?hashes` on a listing have it computed where
+it is not known. A `PUT` with `Repr-Digest: sha-256=:…:` is checked against
+what arrived, and not written where the two differ (`400`, `DigestMismatch`).
+
+**No lost changes.** `If-Match` and `If-Unmodified-Since` are asked twice:
+before the upload is read, and once more after its last byte, right before
+it replaces the file — with nobody else changing that file in between. Two
+clients that both upload over the version they know: one wins, the other gets
+`412` and its upload is thrown away. `DELETE` and `move` take them too.
+
+**What changed.** `GET changes` without a cursor gives the cursor to start
+from; `GET changes?since={cursor}` what changed after it, as the login sees
+it, up to 1000 at a time (`"more": true` where there are more):
+
+```json
+{"cursor": "3f9a0c12-118", "more": false, "changes": [
+  {"type": "created", "path": "/home/a.txt", "entry": {...}, "login": "alice", "time": "..."},
+  {"type": "moved",   "path": "/photos/b.jpg", "from": "/photos/a.jpg", "entry": {...}, ...},
+  {"type": "removed", "path": "/home/old.txt", ...},
+  {"type": "rescan",  "path": "/", ...}]}
+```
+
+`type` is `created`, `changed` (also a new time of change), `removed`,
+`moved` or `rescan`: a mount was added, removed or granted anew, or the
+login's groups changed — list everything again. A move a login sees only one
+side of is a `created` or a `removed` for it. `&wait=30` waits up to 30
+seconds (60 at most) for a change. `GET changes/stream` sends the same as
+Server-Sent Events — `event: changes` with the page as `data` and its cursor
+as `id`, so that `Last-Event-ID` goes on from there — for as long as the
+client listens, and ends when its login does.
+
+The changes are kept in memory, the last 10,000. A cursor of before the
+restart of the server, or too old, is `410` `CursorExpired`, the cursor to go
+on from in `Mimir-Cursor` (and `event: reset` on the stream): list everything
+again, then go on from there. Changes made on the disk behind Mimir's back
+are not in the journal; a client compares from time to time.
+
+**Uploads in pieces.** For what is too big for one request:
+
+| Request | What it does |
+|---------|--------------|
+| `POST uploads` `{"path", "length", "sha256"}` | begins one — `length` and `sha256` may be `null`; `If-Match`, `If-None-Match`, `If-Unmodified-Since` are about the file it replaces — `201`, `Location: /api/v1/uploads/{id}` |
+| `HEAD`, `GET uploads/{id}` | how far it got: `Upload-Offset`, `Upload-Length` |
+| `PATCH uploads/{id}` | the next piece, `Upload-Offset` where it begins; `Upload-Complete: ?1` with the last one, after which it becomes the file and the answer is its entry |
+| `DELETE uploads/{id}` | gives it up |
+
+The header fields are those of the IETF's resumable uploads. A piece is
+written as it arrives: a connection that breaks halfway leaves what came, and
+`HEAD` says where to go on. A piece at another offset is `409`
+`OffsetMismatch`, with the right `Upload-Offset`. The preconditions, the
+quota and the SHA-256 are checked once more when it is complete. Uploads are
+their login's alone, 32 at a time; one nothing arrived for in 24 hours is
+given up, and so is every one when the server stops.
+
+**Quotas.** A login may have one, for its private directory: in
+`users.json` as `"quota"` in bytes, shown in `GET session` as
+`"quota": {"limit": 10737418240, "used": 1234}` (`"limit": null` without one).
+What would not fit is refused before it is read where its length is known,
+and otherwise when it arrives — `507`. A login above a quota made smaller
+may still replace files with smaller ones and remove; mounts are not
+counted.
 
 ## Links for people without a login
 
@@ -152,7 +227,8 @@ program that speaks it.
   forgets them — Windows takes a refusal for a failed upload — and refuses
   everything else; all of it, or none.
 - **`PUT`** streams to the disk as the API's does, with `If-Match` and
-  `If-None-Match`; `X-OC-Mtime`, as ownCloud's and Nextcloud's clients send
+  `If-None-Match` — asked once more right before the file is replaced — and
+  `507` beyond a quota, with RFC 4331's `quota-not-exceeded`; `X-OC-Mtime`, as ownCloud's and Nextcloud's clients send
   it, sets the time of change. A `PUT` with `Content-Range` is refused.
 - **`COPY` goes anywhere**, files keeping their time of change; **`MOVE`**
   within a mount or the private directory. A move into another answers `502`
@@ -234,6 +310,9 @@ OpenSSH's extensions): `sftp`, WinSCP, FileZilla, rclone, sshfs.
   `posix-rename@openssh.com` replaces a file in one step. A move into another
   mount is refused, as everywhere — the client copies.
 - `remove` is for files, `rmdir` for empty directories.
+- **A quota holds**: a file that grows is checked a mebibyte ahead, and once
+  more when it is closed — beyond the quota it is `Failure`, and the file
+  stays as it was.
 - **SETSTAT** sets the size and the time of the last change — on an open
   file, at the moment it is written, which is what `put -p` needs. Mimir
   keeps no owners and no permissions but who may write: a change of either,

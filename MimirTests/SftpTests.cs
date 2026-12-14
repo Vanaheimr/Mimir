@@ -131,6 +131,39 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
+        public async Task AQuota_IsKept_WhileAnUploadGrows_AndWhenItIsClosed()
+        {
+
+            accounts.SetQuota("alice", 1536 * 1024);
+
+            await using var sftp = Sftp("alice");
+
+            var small  = await sftp.OpenAsync("/home/small.bin", Upload);
+            await sftp.WriteAsync(small, 0, new Byte[1024 * 1024]);
+            await sftp.CloseAsync(small);
+
+            var big    = await sftp.OpenAsync("/home/big.bin", Upload);
+
+            // Asked for room up to 1 MiB ahead: 256 KiB fit, and so do 512 KiB more.
+            await sftp.WriteAsync(big, 0,          new Byte[256 * 1024]);
+            await sftp.WriteAsync(big, 256 * 1024, new Byte[512 * 1024]);
+
+            Assert.That(await Refused(async () => await sftp.WriteAsync(big, 768 * 1024, new Byte[768 * 1024])), Is.EqualTo(SftpStatusCode.Failure),
+                        "beyond what was asked for, 1.5 MiB more do not fit");
+
+            Assert.That(await Refused(async () => await sftp.CloseAsync(big)), Is.EqualTo(SftpStatusCode.Failure),
+                        "1 MiB and 768 KiB are more than 1.5 MiB - checked once more when it becomes the file");
+
+            Assert.That(File.Exists(Path.Combine(root, "homes", "alice", "big.bin")), Is.False);
+            Assert.That(Leftovers(), Is.Empty);
+
+            var photos = await sftp.OpenAsync("/photos/big.bin", Upload);
+            await sftp.WriteAsync(photos, 0, new Byte[2 * 1024 * 1024]);
+            await sftp.CloseAsync(photos);
+
+        }
+
+        [Test]
         public async Task AnUpload_WrittenInAnyOrder_BecomesTheFileOnlyWhenClosed()
         {
 

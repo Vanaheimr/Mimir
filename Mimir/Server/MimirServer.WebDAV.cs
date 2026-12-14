@@ -530,7 +530,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             try
             {
-                written = await Request.View.WriteAsync(Request.Path, http.HTTPBodyStream ?? Stream.Null, overwrite, http.CancellationToken).ConfigureAwait(false);
+                // The preconditions once more, right before the file is
+                // replaced, with nobody else changing it in between.
+                written = await Request.View.WriteAsync(Request.Path,
+                                                        http.HTTPBodyStream ?? Stream.Null,
+                                                        new WriteConditions {
+                                                            Overwrite     = overwrite,
+                                                            Precondition  = PreconditionOf(http, Request.Path.ToString()),
+                                                            Length        = (Int64?) http.ContentLength
+                                                        },
+                                                        http.CancellationToken).ConfigureAwait(false);
             }
             catch (VirtualFileSystemException e) when (e.Error == VirtualFileSystemError.AlreadyExists && !overwrite)
             {
@@ -1225,6 +1234,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    VirtualFileSystemError.InvalidPath    => DAVError(Request, HTTPStatusCode.BadRequest,          Exception.Message),
                    VirtualFileSystemError.Unavailable    => DAVError(Request, HTTPStatusCode.ServiceUnavailable,  Exception.Message),
                    VirtualFileSystemError.Locked         => DAVError(Request, HTTPStatusCode.Locked,              Exception.Message, new XElement(DAV + "lock-token-submitted")),
+                   VirtualFileSystemError.PreconditionFailed  => DAVError(Request, HTTPStatusCode.PreconditionFailed,  Exception.Message),
+                   VirtualFileSystemError.QuotaExceeded  => DAVError(Request, HTTPStatusCode.InsufficientStorage, Exception.Message, new XElement(DAV + "quota-not-exceeded")),
+                   VirtualFileSystemError.DigestMismatch => DAVError(Request, HTTPStatusCode.BadRequest,          Exception.Message),
                    _                                     => DAVError(Request, HTTPStatusCode.Conflict,            Exception.Message)
                };
 

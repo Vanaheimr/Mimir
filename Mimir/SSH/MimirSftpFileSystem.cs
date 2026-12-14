@@ -75,6 +75,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             public Boolean          Existed     { get; init; }
             public Boolean          Changed     { get; set; }
             public DateTimeOffset?  ModifyTime  { get; set; }
+            public Int64            RoomUpTo    { get; set; }
         }
 
         private sealed class DirectoryHandle(VirtualPath Path, IReadOnlyList<FileEntry> Entries) : Handle(Path)
@@ -86,6 +87,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
         #region Data
+
+        /// <summary>
+        /// How far a file being written may grow before its room is asked for
+        /// again, where its login has a quota.
+        /// </summary>
+        private const Int64 RoomStep = 1024 * 1024;
 
         /// <summary>
         /// Where a client begins, and a relative path is taken from: the login's
@@ -263,6 +270,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    var content = write.Staged.Content;
 
                    content.Position = write.Append ? content.Length : Offset;
+
+                   // A file that would not fit stops here, not only when it is
+                   // closed - asked again every MiB, and exactly on the close.
+                   var end = Math.Max(content.Length, content.Position + Data.Length);
+
+                   if (end > write.RoomUpTo)
+                   {
+                       await write.Staged.EnsureRoomAsync(end, CancellationToken).ConfigureAwait(false);
+                       write.RoomUpTo = end + RoomStep;
+                   }
 
                    await content.WriteAsync(Data, CancellationToken).ConfigureAwait(false);
 

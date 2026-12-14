@@ -123,10 +123,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #region WriteAsync          (File, Content, Overwrite, ...)
 
         /// <inheritdoc/>
-        public async ValueTask<StorageEntry> WriteAsync(VirtualPath        File,
-                                                        Stream             Content,
-                                                        Boolean            Overwrite,
-                                                        CancellationToken  CancellationToken = default)
+        public async ValueTask<StorageEntry> WriteAsync(VirtualPath                      File,
+                                                        Stream                           Content,
+                                                        Boolean                          Overwrite,
+                                                        Func<StorageEntry?, ValueTask>?  BeforeReplace      = null,
+                                                        CancellationToken                CancellationToken  = default)
         {
 
             // Checked before and after reading the content: before, so that a
@@ -136,6 +137,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             using var buffer = new MemoryStream();
             await Content.CopyToAsync(buffer, CancellationToken).ConfigureAwait(false);
+
+            if (BeforeReplace is not null)
+                await BeforeReplace(await StatAsync(File, CancellationToken).ConfigureAwait(false) is { IsDirectory: false } current ? current : null).ConfigureAwait(false);
 
             return await Locked(() => {
 
@@ -310,7 +314,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                        CancellationToken  CancellationToken = default)
             {
                 Content.Position = 0;
-                return Storage.WriteAsync(File, Content, Overwrite, CancellationToken);
+                return Storage.WriteAsync(File, Content, Overwrite, CancellationToken: CancellationToken);
             }
 
             public ValueTask DisposeAsync()

@@ -92,7 +92,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// Somebody locked it - a WebDAV client that has it open - and the lock
         /// token was not given along.
         /// </summary>
-        Locked
+        Locked,
+
+        /// <summary>
+        /// It is not the version the client said it changes: somebody else
+        /// changed it meanwhile, and the change would have undone theirs.
+        /// </summary>
+        PreconditionFailed,
+
+        /// <summary>
+        /// It does not fit into what the login may keep in its private
+        /// directory.
+        /// </summary>
+        QuotaExceeded,
+
+        /// <summary>
+        /// What arrived is not what the client said it sent: its SHA-256 is
+        /// another than the one given along.
+        /// </summary>
+        DigestMismatch
 
     }
 

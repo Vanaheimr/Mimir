@@ -127,10 +127,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <param name="File">The file.</param>
         /// <param name="Content">Its new content, read to its end.</param>
         /// <param name="Overwrite">Whether a file that is there already is replaced.</param>
+        /// <param name="BeforeReplace">Called once the last byte is written, right before the file is replaced - with the file as it is then, or null. Throwing there leaves the file as it was.</param>
         /// <param name="CancellationToken">Stops the writing; the file then stays as it was.</param>
         ValueTask<StorageEntry>               WriteAsync          (VirtualPath  File,
                                                                    Stream       Content,
                                                                    Boolean      Overwrite,
+                                                                   Func<StorageEntry?, ValueTask>?  BeforeReplace     = null,
                                                                    CancellationToken  CancellationToken = default);
 
         /// <summary>

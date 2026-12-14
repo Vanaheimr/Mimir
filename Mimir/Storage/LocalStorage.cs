@@ -183,10 +183,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #region WriteAsync          (File, Content, Overwrite, ...)
 
         /// <inheritdoc/>
-        public async ValueTask<StorageEntry> WriteAsync(VirtualPath        File,
-                                                        Stream             Content,
-                                                        Boolean            Overwrite,
-                                                        CancellationToken  CancellationToken = default)
+        public async ValueTask<StorageEntry> WriteAsync(VirtualPath                      File,
+                                                        Stream                           Content,
+                                                        Boolean                          Overwrite,
+                                                        Func<StorageEntry?, ValueTask>?  BeforeReplace      = null,
+                                                        CancellationToken                CancellationToken  = default)
         {
 
             String? temporary = null;
@@ -230,6 +231,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                     stream.Flush(flushToDisk: true);
 
                 }
+
+                if (BeforeReplace is not null)
+                    await BeforeReplace(Stat(File, target)).ConfigureAwait(false);
 
                 try
                 {

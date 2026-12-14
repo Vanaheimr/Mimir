@@ -98,6 +98,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public TimeSpan                    UploadTimeout       { get; init; } = TimeSpan.FromHours(12);
 
         /// <summary>
+        /// How long an upload sent in pieces waits for its next piece before
+        /// it is given up, and what arrived of it thrown away.
+        /// </summary>
+        public TimeSpan                    UploadIdleTimeout   { get; init; } = TimeSpan.FromHours(24);
+
+        /// <summary>
+        /// How many uploads in pieces one login may have going on at once.
+        /// </summary>
+        public Int32                       MaxUploadsPerLogin  { get; init; } = 32;
+
+        /// <summary>
         /// What time it is - the system's, but for tests.
         /// </summary>
         public TimeProvider?               Clock               { get; init; }
@@ -184,6 +195,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public SessionStore          Sessions      { get; }
 
         /// <summary>
+        /// The uploads in pieces going on.
+        /// </summary>
+        internal UploadTable         Uploads       { get; }
+
+        /// <summary>
         /// The version of this library.
         /// </summary>
         public static String         Version
@@ -203,6 +219,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             this.Frontend    = Frontend;
             this.Sessions    = new SessionStore(Options.SessionIdleTimeout, Options.SessionMaxAge, Options.Clock);
             this.throttle    = new LoginThrottle(Options.Clock);
+            this.Uploads     = new UploadTable(Options.UploadIdleTimeout, Options.Clock);
 
         }
 
@@ -287,6 +304,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             MapSession(api);
             MapFiles  (api);
             MapShares (api);
+            MapSync   (api);
 
         }
 
@@ -502,6 +520,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public async ValueTask DisposeAsync()
         {
             await HTTPServer.Stop().ConfigureAwait(false);
+            await Uploads.DisposeAsync().ConfigureAwait(false);
         }
 
         #endregion

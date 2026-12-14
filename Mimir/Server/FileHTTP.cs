@@ -256,6 +256,93 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region ReprDigest(Sha256) / TryParseReprDigest(Header, out Sha256) / WantsSha256(Header)
+
+        /// <summary>
+        /// The Repr-Digest field of RFC 9530 for a SHA-256 given as hex digits:
+        /// "sha-256=:base64:".
+        /// </summary>
+        public static String ReprDigest(String Sha256)
+
+            => $"sha-256=:{Convert.ToBase64String(Convert.FromHexString(Sha256))}:";
+
+        /// <summary>
+        /// The SHA-256 a Repr-Digest field names, as 64 lower-case hex digits;
+        /// null where it names none - only other algorithms, which this server
+        /// does not compute and so does not check. False for a field that is
+        /// no Repr-Digest at all, or a SHA-256 that is not 32 bytes.
+        /// </summary>
+        public static Boolean TryParseReprDigest(String?      Header,
+                                                 out String?  Sha256)
+        {
+
+            Sha256 = null;
+
+            if (Header is null)
+                return true;
+
+            foreach (var member in Header.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+
+                var equals = member.IndexOf('=');
+
+                if (equals <= 0)
+                    return false;
+
+                if (!member[..equals].Trim().Equals("sha-256", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var value = member[(equals + 1)..].Trim();
+
+                if (value.Length < 2 || value[0] != ':' || value[^1] != ':')
+                    return false;
+
+                try
+                {
+
+                    var bytes = Convert.FromBase64String(value[1..^1]);
+
+                    if (bytes.Length != 32)
+                        return false;
+
+                    Sha256 = Convert.ToHexStringLower(bytes);
+
+                }
+                catch (FormatException)
+                {
+                    return false;
+                }
+
+            }
+
+            return true;
+
+        }
+
+        /// <summary>
+        /// Whether a Want-Repr-Digest field asks for SHA-256: "sha-256=" with a
+        /// preference above 0 (RFC 9530, Section 4).
+        /// </summary>
+        public static Boolean WantsSha256(String? Header)
+        {
+
+            foreach (var member in (Header ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+
+                var equals = member.IndexOf('=');
+                var name   = (equals < 0 ? member : member[..equals]).Trim();
+
+                if (name.Equals("sha-256", StringComparison.OrdinalIgnoreCase))
+                    return equals < 0 || !Int32.TryParse(member[(equals + 1)..].Trim(), out var preference) || preference > 0;
+
+            }
+
+            return false;
+
+        }
+
+        #endregion
+
         #region ParseDate(Text) / Seconds(Timestamp)
 
         /// <summary>

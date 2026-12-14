@@ -282,6 +282,28 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
+        public async Task Put_BeyondTheQuota_IsInsufficientStorage_AndIfMatchIsAskedAgainLate()
+        {
+
+            server.FileSystem.Accounts.SetQuota("alice", 4);
+
+            using var alice = Alice();
+
+            using (var full = await Put(alice, "dav/home/a.txt", "12345"))
+            {
+                Assert.That((Int32) full.StatusCode, Is.EqualTo(507));
+                Assert.That((await XML(full)).Descendants(D + "quota-not-exceeded").Count(), Is.EqualTo(1), "RFC 4331, Section 6");
+            }
+
+            using (var fits = await Put(alice, "dav/home/a.txt", "1234"))
+                Assert.That(fits.StatusCode, Is.EqualTo(HttpStatusCode.Created));
+
+            using (var stale = await Put(alice, "dav/home/a.txt", "12", ("If-Match", "\"not-the-version\"")))
+                Assert.That(stale.StatusCode, Is.EqualTo(HttpStatusCode.PreconditionFailed));
+
+        }
+
+        [Test]
         public async Task Put_Get_MkCol_Delete()
         {
 

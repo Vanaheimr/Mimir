@@ -58,6 +58,18 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    ? null
                    : $"\"{LastModified.UtcTicks:x}-{Length:x}\"";
 
+        /// <summary>
+        /// The SHA-256 of the file's content, as 64 lower-case hex digits -
+        /// where Mimir knows it: for a file written through it, or hashed since
+        /// it was asked for. Null for one it has not read yet, and a directory.
+        /// </summary>
+        /// <remarks>
+        /// Not the ETag: knowing it means reading the whole file, and a listing
+        /// of a folder of films must not read them all. The ETag changes with
+        /// the length and the time of change, and so is had for nothing.
+        /// </remarks>
+        public String?  Sha256    { get; init; }
+
     }
 
 
@@ -150,7 +162,27 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <summary>
         /// The locks that are held, for every protocol.
         /// </summary>
-        public LockTable   Locks             { get; }
+        public LockTable      Locks          { get; }
+
+        /// <summary>
+        /// The changes made through Mimir, for the sync clients.
+        /// </summary>
+        public ChangeJournal  Journal        { get; }
+
+        /// <summary>
+        /// The SHA-256 of the files, as far as they are known.
+        /// </summary>
+        public ContentHashes  Hashes         { get; } = new ();
+
+        /// <summary>
+        /// How much each login keeps in its private directory.
+        /// </summary>
+        public Quotas         Quotas         { get; }
+
+        /// <summary>
+        /// One gate per path, for a look and a change with nobody in between.
+        /// </summary>
+        internal PathGates    Gates          { get; } = new ();
 
         #endregion
 
@@ -163,19 +195,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <param name="Accounts">The logins.</param>
         /// <param name="Mounts">The mounts.</param>
         /// <param name="Clock">What time it is, for the locks - the system's, but for tests.</param>
+        /// <param name="JournalCapacity">How many changes the journal keeps for the sync clients.</param>
         public VirtualFileSystem(String         DataDirectory,
                                  Accounts       Accounts,
                                  MountTable     Mounts,
-                                 TimeProvider?  Clock   = null)
+                                 TimeProvider?  Clock            = null,
+                                 Int32          JournalCapacity  = 10_000)
         {
 
             this.DataDirectory  = Path.GetFullPath(DataDirectory);
             this.Accounts       = Accounts;
             this.Mounts         = Mounts;
             this.Locks          = new LockTable(Clock);
+            this.Journal        = new ChangeJournal(JournalCapacity, Clock);
+            this.Quotas         = new Quotas(this, Clock);
 
             homeStorage         = login => new LocalStorage(Path.Combine(HomesDirectory!, login), CreateRoot: true);
             mountStorage        = mount => new LocalStorage(ResolveDirectory(mount.Directory));
+
+            Watch();
 
         }
 
@@ -188,18 +226,62 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <param name="HomeStorage">The private directory of a login, by its name.</param>
         /// <param name="MountStorage">The storage of a mount.</param>
         /// <param name="Clock">What time it is, for the locks - the system's, but for tests.</param>
+        /// <param name="JournalCapacity">How many changes the journal keeps for the sync clients.</param>
         public VirtualFileSystem(Accounts                Accounts,
                                  MountTable              Mounts,
                                  Func<String, IStorage>  HomeStorage,
                                  Func<Mount,  IStorage>  MountStorage,
-                                 TimeProvider?           Clock         = null)
+                                 TimeProvider?           Clock            = null,
+                                 Int32                   JournalCapacity  = 10_000)
         {
 
             this.Accounts       = Accounts;
             this.Mounts         = Mounts;
             this.Locks          = new LockTable(Clock);
+            this.Journal        = new ChangeJournal(JournalCapacity, Clock);
+            this.Quotas         = new Quotas(this, Clock);
             this.homeStorage    = HomeStorage;
             this.mountStorage   = MountStorage;
+
+            Watch();
+
+        }
+
+        /// <summary>
+        /// What a login sees changes as a whole when the mounts change, or its
+        /// groups: its sync clients are told to list everything again.
+        /// </summary>
+        private void Watch()
+        {
+
+            var groups = new ConcurrentDictionary<String, String>(StringComparer.Ordinal);
+
+            foreach (var account in Accounts.All)
+                groups[account.Login] = String.Join(',', account.Groups);
+
+            Mounts.  Changed += () => Journal.RecordRescan(null);
+
+            // A new password or quota changes nothing the login sees.
+            Accounts.Changed += login => {
+
+                var now = Accounts.Find(login) is Account account
+                              ? String.Join(',', account.Groups)
+                              : null;
+
+                var before = now is not null
+                                 ? groups.TryGetValue(login, out var had) ? had : null
+                                 : groups.TryRemove(login, out var removed) ? removed : null;
+
+                if (now is not null)
+                    groups[login] = now;
+
+                if (now != before)
+                    Journal.RecordRescan(login);
+
+                if (now is null)
+                    Quotas.Forget(login);
+
+            };
 
         }
 

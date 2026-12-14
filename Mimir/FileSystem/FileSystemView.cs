@@ -205,9 +205,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <param name="Content">Its new content, read to its end.</param>
         /// <param name="Overwrite">Whether a file that is there already is replaced.</param>
         /// <param name="CancellationToken">Stops the writing; the file then stays as it was.</param>
+        public ValueTask<FileEntry> WriteAsync(VirtualPath        File,
+                                               Stream             Content,
+                                               Boolean            Overwrite,
+                                               CancellationToken  CancellationToken = default)
+
+            => WriteAsync(File, Content, new WriteConditions { Overwrite = Overwrite }, CancellationToken);
+
+        /// <summary>
+        /// The file, with the given content - all of it, or the file as it was -
+        /// where the conditions hold: they are looked at before the content is
+        /// read, and once more right before the file is replaced, with nobody
+        /// else changing it in between through Mimir.
+        /// </summary>
+        /// <param name="File">The file.</param>
+        /// <param name="Content">Its new content, read to its end.</param>
+        /// <param name="Conditions">Whether it may replace a file, what has to hold for that file, how long the content says it is, and its SHA-256.</param>
+        /// <param name="CancellationToken">Stops the writing; the file then stays as it was.</param>
         public async ValueTask<FileEntry> WriteAsync(VirtualPath        File,
                                                      Stream             Content,
-                                                     Boolean            Overwrite,
+                                                     WriteConditions    Conditions,
                                                      CancellationToken  CancellationToken = default)
         {
 
@@ -216,13 +233,84 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (stored.IsStorageRoot)
                 throw new VirtualFileSystemException(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
 
-            var isNew = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false) is null;
+            var existing = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false);
 
-            RequireUnlocked(stored, Descendants: false, Membership: isNew);
+            RequireUnlocked(stored, Descendants: false, Membership: existing is null);
 
-            var entry = await Shown(stored, () => stored.Storage.WriteAsync(stored.Inside, Content, Overwrite, CancellationToken)).ConfigureAwait(false);
+            if (Conditions.Precondition is Precondition precondition)
+                Check(precondition, stored, File, existing);
 
-            return Entry(stored, File, entry);
+            #region What still fits, where the login has a quota
+
+            var     quota  = QuotaFor(stored);
+            Int64   used   = 0;
+            Int64?  limit  = null;
+
+            if (quota is Int64 max)
+            {
+
+                used = await fileSystem.Quotas.UsedAsync(Account.Login, CancellationToken).ConfigureAwait(false);
+
+                var room = max - used + (existing is { IsDirectory: false } ? existing.Length : 0);
+
+                if (Conditions.Length > Math.Max(0, room) && Conditions.Length > (existing?.Length ?? 0))
+                    throw QuotaError(File, max, used);
+
+                limit = Math.Max(room, existing?.Length ?? 0);
+
+            }
+
+            #endregion
+
+            var expected  = Conditions.Sha256?.ToLowerInvariant();
+            var content   = new ContentStream(Content, limit, _ => QuotaError(File, quota!.Value, used));
+
+            StorageEntry?  replaced  = null;
+            IDisposable?   gate      = null;
+            StorageEntry   written;
+
+            try
+            {
+
+                written = await Shown(stored, () => stored.Storage.WriteAsync(
+                                                        stored.Inside,
+                                                        content,
+                                                        Conditions.Overwrite,
+                                                        async current => {
+
+                                                            gate      = await fileSystem.Gates.EnterAsync(Key(stored), CancellationToken).ConfigureAwait(false);
+                                                            replaced  = current;
+
+                                                            RequireUnlocked(stored, Descendants: false, Membership: current is null);
+
+                                                            if (Conditions.Precondition is Precondition precondition)
+                                                                Check(precondition, stored, File, current);
+
+                                                            await RequireRoom(stored, File, content.Count - (current?.Length ?? 0), CancellationToken).ConfigureAwait(false);
+
+                                                            if (expected is not null && content.Sha256 != expected)
+                                                                throw new VirtualFileSystemException(VirtualFileSystemError.DigestMismatch,
+                                                                                                     $"What arrived for '{File}' has the SHA-256 {content.Sha256}, not {expected} as was said; it was not written.");
+
+                                                        },
+                                                        CancellationToken
+                                                    )).ConfigureAwait(false);
+
+            }
+            finally
+            {
+                gate?.Dispose();
+                await content.DisposeAsync().ConfigureAwait(false);
+            }
+
+            fileSystem.Hashes.Remember(stored.Storage, stored.Inside, written, content.Sha256);
+
+            if (quota is not null)
+                fileSystem.Quotas.Adjust(Account.Login, written.Length - (replaced?.Length ?? 0));
+
+            Record(replaced is null ? ChangeKind.Created : ChangeKind.Changed, stored, stored.Inside, null, written);
+
+            return Entry(stored, File, written);
 
         }
 
@@ -267,6 +355,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                         IStorage           Storage,
                                                         IStagedFile        Staged,
                                                         Boolean            Overwrite,
+                                                        Precondition?      Precondition,
+                                                        String?            Sha256,
                                                         CancellationToken  CancellationToken)
         {
 
@@ -275,13 +365,47 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (!ReferenceEquals(stored.Storage, Storage) || stored.Inside != Staged.File)
                 throw new VirtualFileSystemException(VirtualFileSystemError.Unavailable, $"'{File}' is somewhere else now than when its writing began.");
 
-            var isNew = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false) is null;
+            using var gate = await fileSystem.Gates.EnterAsync(Key(stored), CancellationToken).ConfigureAwait(false);
 
-            RequireUnlocked(stored, Descendants: false, Membership: isNew);
+            var current = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false);
+
+            RequireUnlocked(stored, Descendants: false, Membership: current is null);
+
+            if (Precondition is not null)
+                Check(Precondition, stored, File, current);
+
+            var replaced = current is { IsDirectory: false } ? current.Length : 0;
+
+            await RequireRoom(stored, File, Staged.Content.Length - replaced, CancellationToken).ConfigureAwait(false);
 
             var entry = await Shown(stored, () => Staged.CommitAsync(Overwrite, CancellationToken)).ConfigureAwait(false);
 
+            fileSystem.Hashes.Remember(stored.Storage, stored.Inside, entry, Sha256);
+
+            if (QuotaFor(stored) is not null)
+                fileSystem.Quotas.Adjust(Account.Login, entry.Length - replaced);
+
+            Record(current is null ? ChangeKind.Created : ChangeKind.Changed, stored, stored.Inside, null, entry);
+
             return Entry(stored, File, entry);
+
+        }
+
+        /// <summary>
+        /// Nothing, where the file being written may grow to the given length
+        /// and still fit into what the login may keep; QuotaExceeded otherwise.
+        /// </summary>
+        internal async ValueTask RequireRoomAsync(VirtualPath        File,
+                                                  Int64              Length,
+                                                  CancellationToken  CancellationToken)
+        {
+
+            if (ResolveForCreate(File, $"write '{File.Name}' into") is not Stored stored || QuotaFor(stored) is null)
+                return;
+
+            var current = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false);
+
+            await RequireRoom(stored, File, Length - (current is { IsDirectory: false } ? current.Length : 0), CancellationToken).ConfigureAwait(false);
 
         }
 
@@ -307,20 +431,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var entry  = await Shown(stored, () => stored.Storage.CreateDirectoryAsync(stored.Inside, CancellationToken)).ConfigureAwait(false);
 
+            Record(ChangeKind.Created, stored, stored.Inside, null, entry);
+
             return Entry(stored, Directory, entry);
 
         }
 
         #endregion
 
-        #region DeleteAsync         (Path, Recursive, ...)
+        #region DeleteAsync         (Path, Recursive, Precondition = null, ...)
 
         /// <summary>
         /// The file or directory gone; a directory with what is in it only when
         /// it is to be recursive.
         /// </summary>
+        public ValueTask DeleteAsync(VirtualPath        Path,
+                                     Boolean            Recursive,
+                                     CancellationToken  CancellationToken = default)
+
+            => DeleteAsync(Path, Recursive, null, CancellationToken);
+
+        /// <summary>
+        /// The file or directory gone, where the precondition holds for it right
+        /// before; a directory with what is in it only when it is to be recursive.
+        /// </summary>
         public async ValueTask DeleteAsync(VirtualPath        Path,
                                            Boolean            Recursive,
+                                           Precondition?      Precondition,
                                            CancellationToken  CancellationToken = default)
         {
 
@@ -328,9 +465,31 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             RequireUnlocked(stored, Descendants: true, Membership: true);
 
-            await Shown(stored, async () => { await stored.Storage.DeleteAsync(stored.Inside, Recursive, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+            StorageEntry? current;
+
+            using (await fileSystem.Gates.EnterAsync(Key(stored), CancellationToken).ConfigureAwait(false))
+            {
+
+                current = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false);
+
+                if (Precondition is not null)
+                    Check(Precondition, stored, Path, current);
+
+                await Shown(stored, async () => { await stored.Storage.DeleteAsync(stored.Inside, Recursive, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+
+            }
 
             fileSystem.Locks.Release(stored.Storage, stored.Inside);
+
+            if (QuotaFor(stored) is not null)
+            {
+                if (current is { IsDirectory: false })
+                    fileSystem.Quotas.Adjust(Account.Login, -current.Length);
+                else
+                    fileSystem.Quotas.Forget(Account.Login);
+            }
+
+            Record(ChangeKind.Removed, stored, stored.Inside, null, current);
 
         }
 
@@ -348,7 +507,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                               Boolean            Overwrite,
                                               CancellationToken  CancellationToken = default)
 
-            => Move(From, To, Overwrite, ReplaceAnything: false, CancellationToken);
+            => Move(From, To, Overwrite, ReplaceAnything: false, null, CancellationToken);
+
+        /// <summary>
+        /// The file or directory under another path, where the precondition
+        /// holds for it right before - within the same mount or the private
+        /// directory. Only a file replaces another, and only when it is to
+        /// overwrite.
+        /// </summary>
+        public ValueTask<FileEntry> MoveAsync(VirtualPath        From,
+                                              VirtualPath        To,
+                                              Boolean            Overwrite,
+                                              Precondition?      Precondition,
+                                              CancellationToken  CancellationToken = default)
+
+            => Move(From, To, Overwrite, ReplaceAnything: false, Precondition, CancellationToken);
 
         /// <summary>
         /// The file or directory under another path, as WebDAV's MOVE with
@@ -361,12 +534,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                   VirtualPath        To,
                                                   CancellationToken  CancellationToken = default)
 
-            => Move(From, To, Overwrite: true, ReplaceAnything: true, CancellationToken);
+            => Move(From, To, Overwrite: true, ReplaceAnything: true, null, CancellationToken);
 
         private async ValueTask<FileEntry> Move(VirtualPath        From,
                                                 VirtualPath        To,
                                                 Boolean            Overwrite,
                                                 Boolean            ReplaceAnything,
+                                                Precondition?      Precondition,
                                                 CancellationToken  CancellationToken)
         {
 
@@ -386,18 +560,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             RequireUnlocked(source,       Descendants: true,  Membership: true);
             RequireUnlocked(destination,  Descendants: true,  Membership: true);
 
+            using var gate = await fileSystem.Gates.EnterAsync([ Key(source), Key(destination) ], CancellationToken).ConfigureAwait(false);
+
+            var before   = await source.     Storage.StatAsync(source.     Inside, CancellationToken).ConfigureAwait(false);
+            var replaced = await destination.Storage.StatAsync(destination.Inside, CancellationToken).ConfigureAwait(false);
+
+            if (Precondition is not null)
+                Check(Precondition, source, From, before);
+
             if (ReplaceAnything && From != To)
             {
 
                 if (To.StartsWith(From))
                     throw new VirtualFileSystemException(VirtualFileSystemError.InvalidPath, $"'{From}' cannot move into itself.");
 
-                if (await Shown(destination, () => destination.Storage.StatAsync(destination.Inside, CancellationToken)).ConfigureAwait(false) is { IsDirectory: true } ||
-                    (await Shown(source, () => source.Storage.StatAsync(source.Inside, CancellationToken)).ConfigureAwait(false))?.IsDirectory == true &&
-                    await destination.Storage.StatAsync(destination.Inside, CancellationToken).ConfigureAwait(false) is not null)
+                if (replaced is { IsDirectory: true } ||
+                    before?.IsDirectory == true && replaced is not null)
                 {
                     await Shown(destination, async () => { await destination.Storage.DeleteAsync(destination.Inside, Recursive: true, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
                     fileSystem.Locks.Release(destination.Storage, destination.Inside);
+                    Record(ChangeKind.Removed, destination, destination.Inside, null, replaced);
                 }
 
             }
@@ -405,7 +587,24 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var entry = await Shown(source, () => source.Storage.MoveAsync(source.Inside, destination.Inside, Overwrite, CancellationToken)).ConfigureAwait(false);
 
             if (From != To)
+            {
+
                 fileSystem.Locks.Release(source.Storage, source.Inside);
+
+                if (before is not null)
+                    fileSystem.Hashes.Carry(source.Storage, source.Inside, before, destination.Storage, destination.Inside, entry);
+
+                if (replaced is not null && QuotaFor(destination) is not null)
+                {
+                    if (replaced.IsDirectory)
+                        fileSystem.Quotas.Forget(Account.Login);
+                    else
+                        fileSystem.Quotas.Adjust(Account.Login, -replaced.Length);
+                }
+
+                Record(ChangeKind.Moved, destination, destination.Inside, source.Inside, entry);
+
+            }
 
             return Entry(destination, To, entry);
 
@@ -461,44 +660,82 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             RequireUnlocked(destination, Descendants: true, Membership: true);
 
+            using var gate = await fileSystem.Gates.EnterAsync(Key(destination), CancellationToken).ConfigureAwait(false);
+
+            #region What fits, where the copy goes into the private directory of a login with a quota
+
+            var tracked  = QuotaFor(destination) is not null;
+            var removed  = 0L;
+
+            if (tracked)
+            {
+
+                var size  = original.IsDirectory && !Recursive
+                                ? 0
+                                : await Quotas.SizeAsync(source.Storage, source.Inside, CancellationToken).ConfigureAwait(false);
+
+                removed   = existing is not null
+                                ? await Quotas.SizeAsync(destination.Storage, destination.Inside, CancellationToken).ConfigureAwait(false)
+                                : 0;
+
+                await RequireRoom(destination, To, size - removed, CancellationToken).ConfigureAwait(false);
+
+            }
+
+            #endregion
+
             if (existing is not null)
             {
                 await Shown(destination, async () => { await destination.Storage.DeleteAsync(destination.Inside, Recursive: true, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
                 fileSystem.Locks.Release(destination.Storage, destination.Inside);
+                Record(ChangeKind.Removed, destination, destination.Inside, null, existing);
             }
 
-            var copy = await CopyStored(source, source.Inside, original, destination, destination.Inside, Recursive, CancellationToken).ConfigureAwait(false);
+            var copied  = 0L;
+            var copy    = await CopyStored(source, source.Inside, original, destination, destination.Inside, Recursive, made => copied += made, CancellationToken).ConfigureAwait(false);
+
+            if (tracked)
+                fileSystem.Quotas.Adjust(Account.Login, copied - removed);
 
             return (Entry(destination, To, copy), existing is not null);
 
         }
 
-        private static async ValueTask<StorageEntry> CopyStored(Stored             Source,
-                                                                VirtualPath        From,
-                                                                StorageEntry       What,
-                                                                Stored             Destination,
-                                                                VirtualPath        To,
-                                                                Boolean            Recursive,
-                                                                CancellationToken  CancellationToken)
+        private async ValueTask<StorageEntry> CopyStored(Stored             Source,
+                                                         VirtualPath        From,
+                                                         StorageEntry       What,
+                                                         Stored             Destination,
+                                                         VirtualPath        To,
+                                                         Boolean            Recursive,
+                                                         Action<Int64>      Copied,
+                                                         CancellationToken  CancellationToken)
         {
 
             if (!What.IsDirectory)
             {
 
                 await using (var content = await Shown(Source, () => Source.Storage.OpenReadAsync(From, CancellationToken)).ConfigureAwait(false))
-                    await Shown(Destination, () => Destination.Storage.WriteAsync(To, content, Overwrite: false, CancellationToken)).ConfigureAwait(false);
+                    await Shown(Destination, () => Destination.Storage.WriteAsync(To, content, Overwrite: false, CancellationToken: CancellationToken)).ConfigureAwait(false);
 
-                return await Shown(Destination, () => Destination.Storage.SetLastModifiedAsync(To, What.LastModified, CancellationToken)).ConfigureAwait(false);
+                var file = await Shown(Destination, () => Destination.Storage.SetLastModifiedAsync(To, What.LastModified, CancellationToken)).ConfigureAwait(false);
+
+                fileSystem.Hashes.Carry(Source.Storage, From, What, Destination.Storage, To, file);
+                Copied(file.Length);
+                Record(ChangeKind.Created, Destination, To, null, file);
+
+                return file;
 
             }
 
             var made = await Shown(Destination, () => Destination.Storage.CreateDirectoryAsync(To, CancellationToken)).ConfigureAwait(false);
 
+            Record(ChangeKind.Created, Destination, To, null, made);
+
             if (!Recursive)
                 return made;
 
             foreach (var child in await Shown(Source, () => Source.Storage.ListAsync(From, CancellationToken)).ConfigureAwait(false))
-                await CopyStored(Source, From.Combine(child.Name), child, Destination, To.Combine(child.Name), Recursive, CancellationToken).ConfigureAwait(false);
+                await CopyStored(Source, From.Combine(child.Name), child, Destination, To.Combine(child.Name), Recursive, Copied, CancellationToken).ConfigureAwait(false);
 
             return made;
 
@@ -521,9 +758,211 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             RequireUnlocked(stored, Descendants: false, Membership: false);
 
-            var entry = await Shown(stored, () => stored.Storage.SetLastModifiedAsync(stored.Inside, LastModified, CancellationToken)).ConfigureAwait(false);
+            var before  = await stored.Storage.StatAsync(stored.Inside, CancellationToken).ConfigureAwait(false);
+            var entry   = await Shown(stored, () => stored.Storage.SetLastModifiedAsync(stored.Inside, LastModified, CancellationToken)).ConfigureAwait(false);
+
+            // The same content at another time: the hash stays what it was.
+            if (before is not null)
+                fileSystem.Hashes.Carry(stored.Storage, stored.Inside, before, stored.Storage, stored.Inside, entry);
+
+            Record(ChangeKind.Changed, stored, stored.Inside, null, entry);
 
             return Entry(stored, Path, entry);
+
+        }
+
+        #endregion
+
+        #region HashAsync           (File, ...)
+
+        /// <summary>
+        /// The SHA-256 of the file's content, as 64 lower-case hex digits: the
+        /// one Mimir knows, or one it reads the whole file for now.
+        /// </summary>
+        public async ValueTask<String> HashAsync(VirtualPath        File,
+                                                 CancellationToken  CancellationToken = default)
+        {
+
+            if (Resolve(File) is not Stored stored)
+                throw new VirtualFileSystemException(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+
+            var entry = await Shown(stored, () => stored.Storage.StatAsync(stored.Inside, CancellationToken)).ConfigureAwait(false)
+                            ?? throw NotFound(File);
+
+            if (entry.IsDirectory)
+                throw new VirtualFileSystemException(VirtualFileSystemError.IsADirectory, $"'{File}' is a directory, not a file.");
+
+            return await Shown(stored, () => fileSystem.Hashes.ComputeAsync(stored.Storage, stored.Inside, entry, CancellationToken)).ConfigureAwait(false);
+
+        }
+
+        #endregion
+
+        #region QuotaAsync          ()
+
+        /// <summary>
+        /// How much the login may keep in its private directory - null for as
+        /// much as the disk holds - and how much it keeps.
+        /// </summary>
+        public async ValueTask<(Int64? Quota, Int64 Used)> QuotaAsync(CancellationToken CancellationToken = default)
+        {
+
+            var account = fileSystem.Accounts.Find(Account.Login)
+                              ?? throw new VirtualFileSystemException(VirtualFileSystemError.AccessDenied, $"There is no login '{Account.Login}' any more.");
+
+            return (account.Quota, await fileSystem.Quotas.UsedAsync(account.Login, CancellationToken).ConfigureAwait(false));
+
+        }
+
+        #endregion
+
+        #region ChangesSince        (Cursor, Max = 1000)
+
+        /// <summary>
+        /// What changed after the cursor, as this login sees it - at most about
+        /// the given number of changes: the changes of one step are never cut
+        /// apart. Without a cursor, none, and the cursor to start from.
+        /// </summary>
+        /// <param name="Cursor">Where the client is; null for nowhere yet.</param>
+        /// <param name="Max">About how many changes at most.</param>
+        public ChangesPage ChangesSince(String?  Cursor,
+                                        Int32    Max = 1000)
+        {
+
+            var journal = fileSystem.Journal;
+
+            if (Cursor is null)
+                return new ChangesPage(journal.Cursor, [], More: false, Reset: false);
+
+            if (!journal.TryParse(Cursor, out var after))
+                throw new ArgumentException($"'{Cursor}' is no cursor.", nameof(Cursor));
+
+            var expired  = true;
+            var entries  = after >= 0
+                               ? journal.Since(after, out expired)
+                               : [];
+
+            if (expired)
+                return new ChangesPage(journal.Cursor, [], More: false, Reset: true);
+
+            var account  = fileSystem.Accounts.Find(Account.Login);
+            var changes  = new List<FileChange>();
+            var last     = after;
+            var more     = false;
+
+            if (account is null)
+                return new ChangesPage(journal.Format(entries.Count > 0 ? entries[^1].Sequence : after), [], More: false, Reset: false);
+
+            var places   = Places(account);
+
+            foreach (var entry in entries)
+            {
+
+                if (changes.Count >= Max)
+                {
+                    more = true;
+                    break;
+                }
+
+                changes.AddRange(Seen(entry, account, places));
+                last = entry.Sequence;
+
+            }
+
+            return new ChangesPage(journal.Format(last), changes, more, Reset: false);
+
+        }
+
+        /// <summary>
+        /// Done once something changed after the cursor - for anybody: the
+        /// change may still be none this login sees.
+        /// </summary>
+        public Task WaitForChangesAsync(String             Cursor,
+                                        CancellationToken  CancellationToken)
+        {
+
+            var journal = fileSystem.Journal;
+
+            return journal.TryParse(Cursor, out var after) && after >= 0
+                       ? journal.WaitAsync(after, CancellationToken)
+                       : Task.CompletedTask;
+
+        }
+
+        /// <summary>
+        /// Where this login sees its storages: its private directory, and the
+        /// mounts it may read.
+        /// </summary>
+        private (IStorage Storage, VirtualPath ShownAt, Access Access, FileEntryKind RootKind)[] Places(Account Account)
+
+            => [ (fileSystem.HomeOf(Account.Login), home, Access.Write, FileEntryKind.Home),
+                 .. Visible(Account).Select(visible => (fileSystem.StorageOf(visible.Mount), visible.Mount.Path, visible.Access, FileEntryKind.Mount)) ];
+
+        /// <summary>
+        /// One change of the journal, as this login sees it: once for every
+        /// place it sees it in - none, where it sees it nowhere.
+        /// </summary>
+        private IEnumerable<FileChange> Seen(JournalEntry                                                                        Entry,
+                                             Account                                                                             Account,
+                                             (IStorage Storage, VirtualPath ShownAt, Access Access, FileEntryKind RootKind)[]   Places)
+        {
+
+            var cursor = fileSystem.Journal.Format(Entry.Sequence);
+
+            if (Entry.Kind == ChangeKind.Rescan)
+            {
+                if (Entry.RescanFor is "" || Entry.RescanFor == Account.Login)
+                    yield return new FileChange(cursor, ChangeKind.Rescan, VirtualPath.Root, null, null, null, Entry.Time);
+                yield break;
+            }
+
+            foreach (var place in Places)
+            {
+
+                var to    = StorageKeys.Locate(Entry.Storage!, Entry.Inside, place.Storage);
+                var from  = Entry.From is VirtualPath was
+                                ? StorageKeys.Locate(Entry.Storage!, was, place.Storage)
+                                : null;
+
+                VirtualPath? none = null;
+
+                var (kind, path, moved) = Entry.Kind switch {
+                                              ChangeKind.Moved when to is not null && from is not null  => (ChangeKind.Moved,   to,   from),
+                                              ChangeKind.Moved when to is not null                      => (ChangeKind.Created, to,   none),
+                                              ChangeKind.Moved when from is not null                    => (ChangeKind.Removed, from, none),
+                                              ChangeKind.Moved                                          => (ChangeKind.Moved,   none, none),
+                                              _                                                         => (Entry.Kind,         to,   none)
+                                          };
+
+                if (path is null)
+                    continue;
+
+                var shown  = place.ShownAt.Append(path.Value);
+                var entry  = kind != ChangeKind.Removed && Entry.Entry is StorageEntry stored
+                                 ? new FileEntry(shown,
+                                                 stored.IsDirectory,
+                                                 stored.Length,
+                                                 stored.LastModified,
+                                                 CanWrite:   place.Access == Access.Write,
+                                                 CanRemove:  place.Access == Access.Write && shown != place.ShownAt,
+                                                 Kind:       shown == place.ShownAt
+                                                                 ? place.RootKind
+                                                                 : stored.IsDirectory
+                                                                       ? FileEntryKind.Directory
+                                                                       : FileEntryKind.File) {
+                                       Sha256 = Entry.Sha256
+                                   }
+                                 : null;
+
+                yield return new FileChange(cursor,
+                                            kind,
+                                            shown,
+                                            moved is VirtualPath old ? place.ShownAt.Append(old) : null,
+                                            entry,
+                                            Entry.Login,
+                                            Entry.Time);
+
+            }
 
         }
 
@@ -912,11 +1351,100 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
-        #region (private static) Entry(...) / VirtualDirectory(...) / NotFound(...)
+        #region (private) Check(Precondition, Stored, Path, Current)
 
-        private static FileEntry Entry(Stored        Stored,
-                                       VirtualPath   Path,
-                                       StorageEntry  Entry)
+        /// <summary>
+        /// PreconditionFailed, with the precondition's own words, where it does
+        /// not hold for what is there.
+        /// </summary>
+        private void Check(Precondition   Precondition,
+                           Stored         Stored,
+                           VirtualPath    Path,
+                           StorageEntry?  Current)
+        {
+
+            if (Precondition(Current is not null ? Entry(Stored, Path, Current) : null) is String why)
+                throw new VirtualFileSystemException(VirtualFileSystemError.PreconditionFailed, why);
+
+        }
+
+        #endregion
+
+        #region (private) QuotaFor(Stored) / RequireRoom(...) / QuotaError(...)
+
+        /// <summary>
+        /// The quota of this login, where the path is in its private directory
+        /// and it has one; null otherwise.
+        /// </summary>
+        private Int64? QuotaFor(Stored Stored)
+
+            => Stored.RootKind == FileEntryKind.Home
+                   ? fileSystem.Accounts.Find(Account.Login)?.Quota
+                   : null;
+
+        /// <summary>
+        /// QuotaExceeded, where so many bytes more would not fit into what
+        /// the login may keep. Less than it keeps now is always fine: a login
+        /// above a quota made smaller may still replace and remove.
+        /// </summary>
+        private async ValueTask RequireRoom(Stored             Stored,
+                                            VirtualPath        Path,
+                                            Int64              Growth,
+                                            CancellationToken  CancellationToken)
+        {
+
+            if (Growth <= 0 || QuotaFor(Stored) is not Int64 quota)
+                return;
+
+            var used = await fileSystem.Quotas.UsedAsync(Account.Login, CancellationToken).ConfigureAwait(false);
+
+            if (used + Growth > quota)
+                throw QuotaError(Path, quota, used);
+
+        }
+
+        private VirtualFileSystemException QuotaError(VirtualPath  Path,
+                                                      Int64        Quota,
+                                                      Int64        Used)
+
+            => new (VirtualFileSystemError.QuotaExceeded,
+                    $"'{Path}' does not fit: '{Account.Login}' may keep {Sizes.Format(Quota)} in /home, and {Sizes.Format(Used)} of it are used.");
+
+        #endregion
+
+        #region (private) Key(Stored) / Record(Kind, Stored, Inside, From, Entry)
+
+        private static String Key(Stored Stored)
+
+            => StorageKeys.Key(Stored.Storage, Stored.Inside);
+
+        /// <summary>
+        /// The change, into the journal - with the SHA-256 of a file, where it
+        /// is known.
+        /// </summary>
+        private void Record(ChangeKind     Kind,
+                            Stored         Stored,
+                            VirtualPath    Inside,
+                            VirtualPath?   From,
+                            StorageEntry?  Entry)
+
+            => fileSystem.Journal.Record(Kind,
+                                         Account.Login,
+                                         Stored.Storage,
+                                         Inside,
+                                         From,
+                                         Entry,
+                                         Entry is { IsDirectory: false }
+                                             ? fileSystem.Hashes.Find(Stored.Storage, Inside, Entry)
+                                             : null);
+
+        #endregion
+
+        #region (private) Entry(...) / VirtualDirectory(...) / NotFound(...)
+
+        private FileEntry Entry(Stored        Stored,
+                                VirtualPath   Path,
+                                StorageEntry  Entry)
 
             => new (Path,
                     Entry.IsDirectory,
@@ -928,7 +1456,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                     ? Stored.RootKind
                                     : Entry.IsDirectory
                                           ? FileEntryKind.Directory
-                                          : FileEntryKind.File);
+                                          : FileEntryKind.File) {
+                   Sha256 = Entry.IsDirectory
+                                ? null
+                                : fileSystem.Hashes.Find(Stored.Storage, Path.RelativeTo(Stored.ShownAt), Entry)
+               };
 
         private static FileEntry VirtualDirectory(VirtualPath Path)
 

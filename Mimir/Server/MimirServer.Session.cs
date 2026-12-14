@@ -156,10 +156,24 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #region (private) GetSession(Request, Who)
 
-        private Task<HTTPResponse> GetSession(HTTPRequest    Request,
-                                              Authenticated  Who)
+        private async Task<HTTPResponse> GetSession(HTTPRequest    Request,
+                                                    Authenticated  Who)
+        {
 
-            => Task.FromResult(JSONResponse(Request, HTTPStatusCode.OK, SessionJSON(Who.Account, Who.Session)));
+            var json = SessionJSON(Who.Account, Who.Session);
+
+            // What the login may keep in /home, and keeps - for the frontend's
+            // bar, and for a sync client that wants to know before it uploads.
+            var (quota, used) = await FileSystem.For(Who.Account).QuotaAsync(Request.CancellationToken).ConfigureAwait(false);
+
+            json["quota"] = new JObject(
+                                new JProperty("limit",  quota is Int64 limit ? limit : null),
+                                new JProperty("used",   used)
+                            );
+
+            return JSONResponse(Request, HTTPStatusCode.OK, json);
+
+        }
 
         #endregion
 
@@ -458,8 +472,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <summary>
         /// What the virtual file system refused, with its HTTP status code.
         /// </summary>
-        private static HTTPResponse FileSystemError(HTTPRequest                 Request,
-                                                    VirtualFileSystemException  Exception)
+        private static HTTPResponse FileSystemError(HTTPRequest                    Request,
+                                                    VirtualFileSystemException     Exception,
+                                                    Action<HTTPResponse.Builder>?  Decorate   = null)
 
             => Error(Request,
                      Exception.Error switch {
@@ -467,11 +482,15 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                          VirtualFileSystemError.AccessDenied   => HTTPStatusCode.Forbidden,
                          VirtualFileSystemError.InvalidPath    => HTTPStatusCode.BadRequest,
                          VirtualFileSystemError.Unavailable    => HTTPStatusCode.ServiceUnavailable,
-                         VirtualFileSystemError.Locked         => HTTPStatusCode.Locked,
+                         VirtualFileSystemError.Locked              => HTTPStatusCode.Locked,
+                         VirtualFileSystemError.PreconditionFailed  => HTTPStatusCode.PreconditionFailed,
+                         VirtualFileSystemError.QuotaExceeded       => HTTPStatusCode.InsufficientStorage,
+                         VirtualFileSystemError.DigestMismatch      => HTTPStatusCode.BadRequest,
                          _                                     => HTTPStatusCode.Conflict
                      },
                      Exception.Error.ToString(),
-                     Exception.Message);
+                     Exception.Message,
+                     Decorate);
 
         #endregion
 

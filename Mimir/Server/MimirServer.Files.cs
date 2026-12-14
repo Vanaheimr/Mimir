@@ -35,12 +35,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// the route: GET /api/v1/list/shared/photos lists /shared/photos.
     /// </para>
     /// <list type="table">
-    ///   <item><term>GET /api/v1/list/{path}</term><description>the entry, and for a directory what is in it</description></item>
-    ///   <item><term>GET, HEAD /api/v1/files/{path}</term><description>a file: one byte range of it with Range, a 304 with If-None-Match</description></item>
-    ///   <item><term>PUT /api/v1/files/{path}</term><description>upload, streamed to the disk; If-None-Match: * only where nothing is, If-Match only over that version</description></item>
-    ///   <item><term>DELETE /api/v1/files/{path}</term><description>a file, or a directory - with ?recursive one that is not empty</description></item>
+    ///   <item><term>GET /api/v1/list/{path}</term><description>the entry, and for a directory what is in it; ?hashes with the SHA-256 of every file</description></item>
+    ///   <item><term>GET, HEAD /api/v1/files/{path}</term><description>a file: one byte range of it with Range, a 304 with If-None-Match; Repr-Digest where the SHA-256 is known or wanted</description></item>
+    ///   <item><term>PUT /api/v1/files/{path}</term><description>upload, streamed to the disk; If-None-Match: * only where nothing is, If-Match only over that version - asked again right before the file is replaced; Repr-Digest is checked</description></item>
+    ///   <item><term>DELETE /api/v1/files/{path}</term><description>a file, or a directory - with ?recursive one that is not empty; If-Match, If-Unmodified-Since</description></item>
     ///   <item><term>POST /api/v1/folders/{path}</term><description>a new directory</description></item>
-    ///   <item><term>POST /api/v1/move</term><description>{"from", "to", "overwrite"}: rename or move, within one mount</description></item>
+    ///   <item><term>POST /api/v1/move</term><description>{"from", "to", "overwrite"}: rename or move, within one mount; If-Match, If-Unmodified-Since about "from"</description></item>
     /// </list>
     /// <para>
     /// The path is read from the request-target as it was sent, and each
@@ -92,7 +92,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                          );
 
             if (entry.IsDirectory)
-                json["entries"] = new JArray((await view.ListAsync(path, Request.CancellationToken).ConfigureAwait(false)).Select(EntryJSON));
+            {
+
+                IEnumerable<FileEntry> entries = await view.ListAsync(path, Request.CancellationToken).ConfigureAwait(false);
+
+                // ?hashes: the SHA-256 of every file, read now where it is not
+                // known yet - what a sync client asks for once, to find out
+                // which of its files are there already.
+                if (Flag(Request, "hashes"))
+                {
+
+                    var hashed = new List<FileEntry>();
+
+                    foreach (var child in entries)
+                        hashed.Add(child.IsDirectory || child.Sha256 is not null
+                                       ? child
+                                       : child with { Sha256 = await TryHash(view, child.Path, Request.CancellationToken).ConfigureAwait(false) });
+
+                    entries = hashed;
+
+                }
+
+                json["entries"] = new JArray(entries.Select(EntryJSON));
+
+            }
+
+            else if (Flag(Request, "hashes") && entry.Sha256 is null)
+                json["entry"] = EntryJSON(entry with { Sha256 = await TryHash(view, path, Request.CancellationToken).ConfigureAwait(false) });
 
             return JSONResponse(Request, HTTPStatusCode.OK, json);
 
@@ -145,12 +171,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var modified  = FileHTTP.Seconds(entry.LastModified);
             var length    = entry.Length;
 
+            // RFC 9530: the SHA-256 of the whole file - also for a range of it -
+            // where it is known, or where the client asks for it.
+            var sha256    = entry.Sha256 ??
+                            (FileHTTP.WantsSha256(Request.GetHeaderField("Want-Repr-Digest"))
+                                 ? await view.HashAsync(Path, Request.CancellationToken).ConfigureAwait(false)
+                                 : null);
+
             void validators(HTTPResponse.Builder Response)
             {
                 Response.ETag          = etag;
                 Response.LastModified  = modified;
                 Response.CacheControl  = "private, no-cache";
                 Response.AcceptRanges  = "bytes";
+                if (sha256 is not null)
+                    Response.Set("Repr-Digest", FileHTTP.ReprDigest(sha256));
             }
 
             #region Preconditions, in the order of RFC 9110, Section 13.2.2
@@ -292,13 +327,24 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             #endregion
 
+            if (!FileHTTP.TryParseReprDigest(Request.GetHeaderField("Repr-Digest"), out var sha256))
+                return Error(Request, HTTPStatusCode.BadRequest, "BadRequest", "Repr-Digest is sha-256=:...: with the 32 bytes of the SHA-256 in Base64 (RFC 9530).");
+
             FileEntry written;
 
             try
             {
+                // The preconditions once more, right before the file is
+                // replaced: an upload takes long, and somebody else may have
+                // changed the file meanwhile.
                 written = await view.WriteAsync(path,
                                                 Request.HTTPBodyStream ?? Stream.Null,
-                                                overwrite,
+                                                new WriteConditions {
+                                                    Overwrite     = overwrite,
+                                                    Precondition  = PreconditionOf(Request, path.ToString()),
+                                                    Length        = (Int64?) Request.ContentLength,
+                                                    Sha256        = sha256
+                                                },
                                                 Request.CancellationToken).ConfigureAwait(false);
             }
             catch (VirtualFileSystemException e) when (e.Error == VirtualFileSystemError.AlreadyExists && !overwrite)
@@ -311,7 +357,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             return JSONResponse(Request,
                                 existing is null ? HTTPStatusCode.Created : HTTPStatusCode.OK,
                                 EntryJSON(written),
-                                response => response.ETag = written.ETag);
+                                response => {
+                                    response.ETag = written.ETag;
+                                    if (written.Sha256 is String hash)
+                                        response.Set("Repr-Digest", FileHTTP.ReprDigest(hash));
+                                });
 
         }
 
@@ -326,7 +376,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var path       = RequestPath(Request, "v1/files");
             var recursive  = Flag(Request, "recursive");
 
-            await FileSystem.For(Who.Account).DeleteAsync(path, recursive, Request.CancellationToken).ConfigureAwait(false);
+            // If-Match: a sync client removes the version it knew, and not the
+            // one somebody else put there since.
+            await FileSystem.For(Who.Account).DeleteAsync(path, recursive, PreconditionOf(Request, path.ToString()), Request.CancellationToken).ConfigureAwait(false);
 
             Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' removed {path}{(recursive ? " and everything in it" : "")}.");
 
@@ -369,7 +421,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var from   = VirtualPath.Parse(fromText);
             var to     = VirtualPath.Parse(toText);
-            var entry  = await FileSystem.For(Who.Account).MoveAsync(from, to, overwrite, Request.CancellationToken).ConfigureAwait(false);
+
+            // If-Match and If-Unmodified-Since are about what is moved.
+            var entry  = await FileSystem.For(Who.Account).MoveAsync(from, to, overwrite, PreconditionOf(Request, from.ToString()), Request.CancellationToken).ConfigureAwait(false);
 
             Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' moved {from} to {to}.");
 
@@ -490,6 +544,28 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region (private static) TryHash(View, Path, CancellationToken)
+
+        /// <summary>
+        /// The SHA-256 of a file in a listing - null for one that went away
+        /// while the others were hashed.
+        /// </summary>
+        private static async Task<String?> TryHash(FileSystemView     View,
+                                                   VirtualPath        Path,
+                                                   CancellationToken  CancellationToken)
+        {
+            try
+            {
+                return await View.HashAsync(Path, CancellationToken).ConfigureAwait(false);
+            }
+            catch (VirtualFileSystemException e) when (e.Error is VirtualFileSystemError.NotFound or VirtualFileSystemError.IsADirectory)
+            {
+                return null;
+            }
+        }
+
+        #endregion
+
         #region (private static) NotModified(Request, Validators)
 
         private static HTTPResponse NotModified(HTTPRequest                   Request,
@@ -527,11 +603,76 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             if (!Entry.IsDirectory)
             {
+
                 json["size"]  = Entry.Length;
                 json["etag"]  = Entry.ETag;
+
+                if (Entry.Sha256 is String sha256)
+                    json["sha256"] = sha256;
+
             }
 
             return json;
+
+        }
+
+        #endregion
+
+        #region (private static) PreconditionOf(Request, Shown)
+
+        /// <summary>
+        /// What the request's If-Match, If-Unmodified-Since and If-None-Match
+        /// ask of the file it changes, in the order of RFC 9110, Section
+        /// 13.2.2 - as a precondition the virtual file system asks right before
+        /// the change, with nobody else changing the file in between. Null for
+        /// a request that asks nothing. "If-None-Match: *" is the caller's: it
+        /// is "do not overwrite", which the change itself makes sure of.
+        /// </summary>
+        /// <param name="Request">The request.</param>
+        /// <param name="Shown">The path as the client sees it, for the messages.</param>
+        private static Precondition? PreconditionOf(HTTPRequest  Request,
+                                                    String       Shown)
+        {
+
+            var ifMatch          = Request.IfMatch?.Trim();
+            var unmodifiedSince  = ifMatch is null ? FileHTTP.ParseDate(Request.IfUnmodifiedSince) : null;
+            var ifNoneMatch      = Request.IfNoneMatch?.Trim();
+
+            if (ifNoneMatch == "*")
+                ifNoneMatch = null;
+
+            if (ifMatch is null && unmodifiedSince is null && ifNoneMatch is null)
+                return null;
+
+            return current => {
+
+                if (ifMatch is not null)
+                {
+
+                    var matches = ifMatch == "*"
+                                      ? current is not null
+                                      : current?.ETag is String version && FileHTTP.Matches(ifMatch, version, Weak: false);
+
+                    if (!matches)
+                        return $"'{Shown}' is not the version If-Match names.";
+
+                }
+
+                // Without a file there is no modification date, and the field
+                // is ignored (Section 13.1.4); so it is for a directory.
+                else if (current is { IsDirectory: false } &&
+                         unmodifiedSince is DateTimeOffset since &&
+                         FileHTTP.Seconds(current.LastModified) > since)
+                    return $"'{Shown}' changed since {since:r}.";
+
+                if (ifNoneMatch is not null &&
+                    current?.ETag is String now &&
+                    FileHTTP.Matches(ifNoneMatch, now, Weak: true))
+                    return $"'{Shown}' is the version If-None-Match names.";
+
+                return null;
+
+            };
 
         }
 
