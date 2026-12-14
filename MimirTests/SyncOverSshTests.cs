@@ -318,6 +318,18 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             Assert.That(entry.Sha256, Is.EqualTo(sha256));
             Assert.That(entry.ETag,   Is.Not.Null);
 
+            // With the version the replication gave it - the one the feed shows - as over HTTP.
+            Assert.That(entry.Version, Is.Not.Null);
+            Assert.That(entry.Version, Is.EqualTo((await api.GetStateAsync("/home/a.txt")).State!.Version));
+
+            // And a move, at its new path - and back.
+            var moved = await api.MoveAsync("/home/a.txt", "/home/b.txt", entry.ETag);
+
+            Assert.That(moved.Version, Is.Not.Null);
+            Assert.That(moved.Version, Is.EqualTo((await api.GetStateAsync("/home/b.txt")).State!.Version));
+
+            entry = await api.MoveAsync("/home/b.txt", "/home/a.txt", moved.ETag);
+
             // Only where nothing is.
             var exists = await Assert.ThrowsAsync<MimirApiException>(() => api.UploadAsync("/home/a.txt", file, 7, sha256, DateTimeOffset.UtcNow, null, OnlyIfNew: true));
 

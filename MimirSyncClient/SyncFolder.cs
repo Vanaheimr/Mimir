@@ -1152,7 +1152,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                                   ServerTicks  = moved.Modified.UtcTicks,
                                                   Sha256       = sha256,
                                                   ETag         = moved.ETag,
-                                                  Pending      = true
+                                                  Pending      = true,
+                                                  Sent         = moved.Version
                                               };
 
                             db.Entries[from] = new BaseEntry {

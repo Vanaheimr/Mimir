@@ -202,8 +202,9 @@ quota and the SHA-256 are checked once more when it is complete. Uploads are
 their login's alone, 32 at a time; one nothing arrived for in 24 hours is
 given up, and so is every one when the server stops.
 
-**The version of an upload.** With replication, the entry a `PUT` or the
-last piece answers with has the `version` the replication gave the file —
+**The version of an upload.** With replication, the entry a `PUT`, the
+last piece or a `move` answers with has the `version` the replication gave
+the file at its path —
 the one the feed shows for it — where that took no longer than two seconds.
 The feed shows only the last state of a path: an upload and what came after
 it — somebody removed it, changed it — may come as one. By that version a
@@ -525,7 +526,7 @@ channel carries many requests at once: a feed that waits holds up nothing.
 | `put` | `path`, `length`, `sha256`, `modified`, `ifMatch` or `onlyIfNew` | the file in `data` pieces after it; then `entry`: `path`, `type`, `modified`, `size`, `etag`, `sha256` — and `version`, as over HTTP |
 | `mkdir` | `path` | `entry` — 409 `AlreadyExists` where one is |
 | `delete` | `path`, `ifMatch`, `recursive` | `{}` |
-| `move` | `from`, `to`, `ifMatch`, `overwrite` | `entry`, at its new path |
+| `move` | `from`, `to`, `ifMatch`, `overwrite` | `entry`, at its new path — with `version`, as over HTTP |
 | `cancel` | `of`: the id of a request | — the request ends, and nothing more is said of it |
 
 - **An answer** is `{"id": 7, "result": {...}}` or `{"id": 7, "error":

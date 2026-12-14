@@ -430,11 +430,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var to     = VirtualPath.Parse(toText);
 
             // If-Match and If-Unmodified-Since are about what is moved.
-            var entry  = await FileSystem.For(Who.Account).MoveAsync(from, to, overwrite, PreconditionOf(Request, from.ToString()), Request.CancellationToken).ConfigureAwait(false);
+            var view   = FileSystem.For(Who.Account);
+            var entry  = await view.MoveAsync(from, to, overwrite, PreconditionOf(Request, from.ToString()), Request.CancellationToken).ConfigureAwait(false);
 
             Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' moved {from} to {to}.");
 
-            return JSONResponse(Request, HTTPStatusCode.OK, EntryJSON(entry));
+            // With the version the replication gave it at its new path, as an upload.
+            return JSONResponse(Request, HTTPStatusCode.OK, WithVersion(EntryJSON(entry), await SyncFeed.RecordedAsync(Options.Replication, view, to, entry.Sha256, Request.CancellationToken).ConfigureAwait(false)));
 
         }
 
@@ -594,7 +596,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #region (static) WithVersion(EntryJSON, Recorded)
 
         /// <summary>
-        /// The entry of what was just uploaded, with the version the
+        /// The entry of what was just uploaded or moved, with the version the
         /// replication gave it - where it did so in time.
         /// </summary>
         private static JObject WithVersion(JObject        EntryJSON,

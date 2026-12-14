@@ -309,6 +309,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             Assert.That(whole.Version,   Is.EqualTo((await api.GetStateAsync("/home/whole.bin")).State!.Version));
             Assert.That(pieces.Version,  Is.EqualTo((await api.GetStateAsync("/home/pieces.bin")).State!.Version));
 
+            // And a move, at its new path.
+            var moved = await api.MoveAsync("/home/whole.bin", "/home/moved.bin", whole.ETag);
+
+            Assert.That(moved.Version,   Is.Not.Null);
+            Assert.That(moved.Version,   Is.EqualTo((await api.GetStateAsync("/home/moved.bin")).State!.Version));
+
             // Only over the version it knows.
             Assert.That(async () => await new MimirApi(pool).UploadAsync("/home/whole.bin", file, bytes.Length, sha, Then, "\"1-1\"", OnlyIfNew: false),
                         Throws.InstanceOf<MimirApiException>().With.Property(nameof(MimirApiException.Status)).EqualTo(System.Net.HttpStatusCode.PreconditionFailed));
@@ -513,6 +519,98 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
             await a.Replicator.SettleAsync();
             Assert.That((await folder.SyncAsync()).Changed, Is.False);
+
+        }
+
+        /// <summary>
+        /// One pass of a client that knows a.txt, after a.txt was moved to
+        /// b.txt here - as one 'sync' at the prompt does, and then the program
+        /// ends: a new client goes on from what that one kept.
+        /// </summary>
+        private async Task<(SyncFolder Folder, String Directory)> MovedInOnePass()
+        {
+
+            var (first, pool, local) = Client("laptop", [ a ]);
+
+            WriteLocal(local, "a.txt", "mine");
+            await first.SyncAsync();
+            await a.Replicator.SettleAsync();
+            await first.SyncAsync();
+
+            File.Move(Path.Combine(local, "a.txt"), Path.Combine(local, "b.txt"));
+
+            Assert.That((await first.SyncAsync()).Moved, Is.EqualTo(1));
+            await first.DisposeAsync();
+
+            Assert.That(await Read(a, "/home/b.txt"), Is.EqualTo("mine"));
+
+            var folder = new SyncFolder(new MimirApi(pool), local, "/home");
+            clients.Add(folder);
+
+            return (folder, local);
+
+        }
+
+        [Test]
+        public async Task Sync_AMoveHere_RemovedThere_BeforeItWasShownBack_IsRemovedHere()
+        {
+
+            var (folder, local) = await MovedInOnePass();
+
+            await a.View("alice").DeleteAsync(P("/home/b.txt"), Recursive: false);
+            await a.Replicator.SettleAsync();
+
+            var report = await folder.SyncAsync();
+
+            Assert.That(report.Problems,                                Is.Zero);
+            Assert.That(File.Exists(Path.Combine(local, "b.txt")),      Is.False, "removed here");
+            Assert.That(File.Exists(Path.Combine(local, "a.txt")),      Is.False);
+            Assert.That(await Stat(a, "/home/b.txt"),                   Is.Null,  "nothing came back there");
+            Assert.That(await Stat(a, "/home/a.txt"),                   Is.Null);
+
+        }
+
+        [Test]
+        public async Task Sync_AMoveHere_ChangedThere_BeforeItWasShownBack_ComesDown_WithoutAConflict()
+        {
+
+            var (folder, local) = await MovedInOnePass();
+
+            await Write(a, "/home/b.txt", "changed there");
+
+            var report = await folder.SyncAsync();
+
+            Assert.That(report.Problems,                                     Is.Zero);
+            Assert.That(report.Conflicts,                                    Is.Zero);
+            Assert.That(ReadLocal(local, "b.txt"),                           Is.EqualTo("changed there"));
+            Assert.That(await Read(a, "/home/b.txt"),                        Is.EqualTo("changed there"));
+            Assert.That(Directory.GetFiles(local).Select(Path.GetFileName),  Is.EquivalentTo(new[] { "b.txt" }));
+
+        }
+
+        [Test]
+        public async Task Sync_AFolderMadeHere_RemovedThere_BeforeItWasShownBack_IsRemovedHere()
+        {
+
+            var (first, pool, local) = Client("laptop", [ a ]);
+
+            Directory.CreateDirectory(Path.Combine(local, "empty"));
+            await first.SyncAsync();
+            await first.DisposeAsync();
+
+            Assert.That(await Stat(a, "/home/empty"), Is.Not.Null);
+
+            await a.View("alice").DeleteAsync(P("/home/empty"), Recursive: false);
+            await a.Replicator.SettleAsync();
+
+            var folder = new SyncFolder(new MimirApi(pool), local, "/home");
+            clients.Add(folder);
+
+            var report = await folder.SyncAsync();
+
+            Assert.That(report.Problems,                                  Is.Zero);
+            Assert.That(Directory.Exists(Path.Combine(local, "empty")),   Is.False, "removed here");
+            Assert.That(await Stat(a, "/home/empty"),                     Is.Null,  "nothing came back there");
 
         }
 

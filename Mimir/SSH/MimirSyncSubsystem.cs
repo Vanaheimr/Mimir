@@ -660,7 +660,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             Logger.Log(LogLevel.Info, $"'{Peer.Login}' moved {from} to {to} over SSH.");
 
-            return [ Pair("entry", EntryOf(entry)) ];
+            // With the version the replication gave it at its new path, as an upload.
+            var recorded = await SyncFeed.RecordedAsync(Replication, View, to, entry.Sha256, CancellationToken).ConfigureAwait(false);
+
+            return [ Pair("entry", recorded is null
+                                       ? EntryOf(entry)
+                                       : [ .. EntryOf(entry), Pair("version", recorded.Version.Counters.Select(counter => Pair(counter.Key, counter.Value)).ToArray()) ]) ];
 
         }
 
