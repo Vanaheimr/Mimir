@@ -254,7 +254,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 if (embedded.Count == 0)
                     throw new InvalidOperationException($"No frontend is built into {typeof(MimirServer).Assembly.GetName().Name}: " +
-                                                         "it was built with -p:SkipFrontendBuild=true and no Frontend/dist. " +
+                                                         "it was built with -p:WithoutFrontend=true, or -p:SkipFrontendBuild=true and no Frontend/dist. " +
                                                          "Build it again without that, or give a frontend directory.");
 
                 content = embedded;

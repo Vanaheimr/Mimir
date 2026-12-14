@@ -196,6 +196,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         /// </summary>
         public Func<String, Boolean> Ignore    { get; init; } = DefaultIgnore;
 
+        /// <summary>
+        /// When the last pass ended that reached its end; null before the first.
+        /// </summary>
+        public DateTimeOffset?  LastPass       { get; private set; }
+
+        /// <summary>
+        /// What that pass did.
+        /// </summary>
+        public SyncReport?      LastReport     { get; private set; }
+
+        /// <summary>
+        /// Why the last pass did not reach its end; null where it did.
+        /// </summary>
+        public String?          LastError      { get; private set; }
+
         #endregion
 
         #region Events
@@ -204,6 +219,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         /// What the sync does and what goes wrong.
         /// </summary>
         public event Action<SyncLogLevel, String>? Logged;
+
+        /// <summary>
+        /// A pass ended, well or not: <see cref="LastPass"/>, <see cref="LastReport"/>
+        /// and <see cref="LastError"/> say how.
+        /// </summary>
+        public event Action<SyncFolder>? Passed;
 
         #endregion
 
@@ -274,6 +295,48 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         /// goes there.
         /// </summary>
         public async Task<SyncReport> SyncAsync(CancellationToken CancellationToken = default)
+        {
+
+            try
+            {
+
+                var report  = await PassAsync(CancellationToken).ConfigureAwait(false);
+
+                LastPass    = DateTimeOffset.UtcNow;
+                LastReport  = report;
+                LastError   = null;
+
+                RaisePassed();
+
+                return report;
+
+            }
+            catch (Exception e) when (e is not OperationCanceledException || !CancellationToken.IsCancellationRequested)
+            {
+
+                LastError = e.Message;
+
+                RaisePassed();
+
+                throw;
+
+            }
+
+        }
+
+        private void RaisePassed()
+        {
+            try
+            {
+                Passed?.Invoke(this);
+            }
+            catch
+            {
+                // A listener that fails does not stop the sync.
+            }
+        }
+
+        private async Task<SyncReport> PassAsync(CancellationToken CancellationToken)
         {
 
             await gate.WaitAsync(CancellationToken).ConfigureAwait(false);
@@ -354,8 +417,14 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
 
                 try
                 {
+
                     await SyncAsync(CancellationToken).ConfigureAwait(false);
                     lastScan = DateTimeOffset.UtcNow;
+
+                    // Here, after a pass: a folder that was not there at first -
+                    // a disk plugged in later - is watched once it is.
+                    StartWatching();
+
                 }
                 catch (OperationCanceledException) when (CancellationToken.IsCancellationRequested)
                 {

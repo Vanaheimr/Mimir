@@ -24,7 +24,8 @@
   </ItemGroup>
 
   <!--
-    SkipFrontendBuild belongs to this project alone and stops here.
+    SkipFrontendBuild and WithoutFrontend belong to this project alone and
+    stop here.
 
     A test project that sets it as a global property would otherwise hand it
     on to Hermod and Styx as well, which then become second project instances
@@ -33,7 +34,7 @@
   -->
   <ItemDefinitionGroup>
     <ProjectReference>
-      <GlobalPropertiesToRemove>SkipFrontendBuild</GlobalPropertiesToRemove>
+      <GlobalPropertiesToRemove>SkipFrontendBuild;WithoutFrontend</GlobalPropertiesToRemove>
     </ProjectReference>
   </ItemDefinitionGroup>
 
@@ -50,6 +51,10 @@
 
       dotnet build                            builds the frontend when its inputs changed
       dotnet build -p:SkipFrontendBuild=true  backend only, reuses the existing dist/
+      dotnet build -p:WithoutFrontend=true    no frontend at all, and no Node.js: for a
+                                              repository that starts servers in its tests
+                                              only. Such a server needs a frontend directory
+                                              (MimirServerOptions.FrontendDirectory) to start.
 
     Three targets on purpose:
       - NpmInstall     runs "npm ci" only when node_modules is missing
@@ -65,7 +70,7 @@
     <FrontendDir>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', 'Frontend'))</FrontendDir>
     <FrontendDist>$([MSBuild]::NormalizeDirectory('$(FrontendDir)', 'dist'))</FrontendDist>
     <FrontendResourcePrefix>$(RootNamespace).HTTPRoot.</FrontendResourcePrefix>
-    <FrontendBuildEnabled Condition="'$(SkipFrontendBuild)' != 'true' And '$(DesignTimeBuild)' != 'true'">true</FrontendBuildEnabled>
+    <FrontendBuildEnabled Condition="'$(SkipFrontendBuild)' != 'true' And '$(WithoutFrontend)' != 'true' And '$(DesignTimeBuild)' != 'true'">true</FrontendBuildEnabled>
   </PropertyGroup>
 
   <ItemGroup Label="Frontend">
@@ -83,7 +88,7 @@
     <Exec Command="npm run build" WorkingDirectory="$(FrontendDir)" />
   </Target>
 
-  <Target Name="EmbedFrontend" DependsOnTargets="BuildFrontend" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+  <Target Name="EmbedFrontend" DependsOnTargets="BuildFrontend" BeforeTargets="BeforeBuild" Condition="'$(DesignTimeBuild)' != 'true' And '$(WithoutFrontend)' != 'true'">
 
     <Error Condition="!Exists('$(FrontendDist)index.html')" Text="Frontend build output '$(FrontendDist)' is missing. Run 'npm run build' in '$(FrontendDir)' or drop -p:SkipFrontendBuild=true." />
 

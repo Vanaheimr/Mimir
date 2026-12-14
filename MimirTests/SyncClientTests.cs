@@ -312,6 +312,47 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         #region Both ways
 
         [Test]
+        public async Task Sync_SaysHowTheLastPassWent()
+        {
+
+            var (folder, _, local) = Client("laptop", [ a ]);
+            var passed             = 0;
+
+            folder.Passed += _ => passed++;
+
+            Assert.That(folder.LastPass, Is.Null);
+
+            WriteLocal(local, "here.txt", "from here");
+
+            await folder.SyncAsync();
+
+            Assert.That(folder.LastPass,                Is.Not.Null);
+            Assert.That(folder.LastReport!.Uploaded,    Is.EqualTo(1));
+            Assert.That(folder.LastError,               Is.Null);
+            Assert.That(passed,                         Is.EqualTo(1));
+
+            // A folder that went away: the pass says why it did not reach its
+            // end, and the pass before stays what it was.
+            var before = folder.LastPass;
+
+            Directory.Move(local, local + "-elsewhere");
+
+            await Assert.ThrowsAsync<DirectoryNotFoundException>(() => folder.SyncAsync());
+
+            Assert.That(folder.LastError,               Does.Contain("is not there"));
+            Assert.That(folder.LastPass,                Is.EqualTo(before));
+            Assert.That(passed,                         Is.EqualTo(2));
+
+            Directory.Move(local + "-elsewhere", local);
+
+            await folder.SyncAsync();
+
+            Assert.That(folder.LastError,               Is.Null);
+            Assert.That(passed,                         Is.EqualTo(3));
+
+        }
+
+        [Test]
         public async Task Sync_BringsFilesBothWays_WithTheirTimes()
         {
 
