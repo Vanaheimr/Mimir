@@ -186,6 +186,52 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region RecordedAsync(Replicator, View, Path, Sha256, CancellationToken)
+
+        /// <summary>
+        /// How long an upload waits for the replication to give what it wrote
+        /// a version, at most.
+        /// </summary>
+        public static readonly TimeSpan RecordWait = TimeSpan.FromSeconds(2);
+
+        /// <summary>
+        /// The state the replication recorded for what was just written there -
+        /// with the version a sync client tells by whether a server it talks to
+        /// later has that upload, or something that came after it. Null without
+        /// replication, where it took longer than <see cref="RecordWait"/>, or
+        /// where the file is another already.
+        /// </summary>
+        public static async Task<ReplicaState?> RecordedAsync(Replicator?        Replicator,
+                                                              FileSystemView     View,
+                                                              VirtualPath        Path,
+                                                              String?            Sha256,
+                                                              CancellationToken  CancellationToken)
+        {
+
+            if (Replicator is null)
+                return null;
+
+            using var within = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
+            within.CancelAfter(RecordWait);
+
+            try
+            {
+                await Replicator.SettleAsync(within.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!CancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            return StateOf(Replicator, View, Path) is { Deleted: false } state &&
+                   (Sha256 is null || String.Equals(state.Sha256, Sha256, StringComparison.OrdinalIgnoreCase))
+                       ? state
+                       : null;
+
+        }
+
+        #endregion
+
         #region StateOf(Replicator, View, Path)
 
         /// <summary>

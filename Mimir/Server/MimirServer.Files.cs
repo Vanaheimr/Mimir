@@ -363,7 +363,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             return JSONResponse(Request,
                                 existing is null ? HTTPStatusCode.Created : HTTPStatusCode.OK,
-                                EntryJSON(written),
+                                WithVersion(EntryJSON(written), await SyncFeed.RecordedAsync(Options.Replication, view, path, written.Sha256, Request.CancellationToken).ConfigureAwait(false)),
                                 response => {
                                     response.ETag = written.ETag;
                                     if (written.Sha256 is String hash)
@@ -586,6 +586,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             Validators(response);
 
             return response.AsImmutable;
+
+        }
+
+        #endregion
+
+        #region (static) WithVersion(EntryJSON, Recorded)
+
+        /// <summary>
+        /// The entry of what was just uploaded, with the version the
+        /// replication gave it - where it did so in time.
+        /// </summary>
+        private static JObject WithVersion(JObject        EntryJSON,
+                                           ReplicaState?  Recorded)
+        {
+
+            if (Recorded is not null)
+                EntryJSON["version"] = new JObject(Recorded.Version.Counters.Select(counter => new JProperty(counter.Key, counter.Value)));
+
+            return EntryJSON;
 
         }
 

@@ -698,6 +698,22 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
             var db    = database!;
             var known = db.Entries.GetValueOrDefault(Rel);
 
+            #region A change of ours, and something after it: ours is there, the rest is applied as a change there
+
+            // The feed shows only the last state of a path: an upload of ours
+            // and what came after it - somebody removed it, changed it - may
+            // come as one. The version the server gave the upload tells it from
+            // a server that lacks the upload, which is sent it again.
+            if (known is { Pending: true, Sent: SyncVersion sent } && State.Version.Compare(sent) == SyncOrder.After)
+            {
+                known.Version  = sent;
+                known.Pending  = false;
+                known.Repush   = false;
+                known.Sent     = null;
+            }
+
+            #endregion
+
             #region Not new: a version this client knows already - or an older one
 
             if (known?.Version is SyncVersion version)
@@ -759,6 +775,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                 known.Version  = State.Version;
                 known.Pending  = false;
                 known.Repush   = false;
+                known.Sent     = null;
 
                 if (!State.IsDirectory)
                 {
@@ -1181,7 +1198,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                                               Sha256       = sha256,
                                               ETag         = entry.ETag,
                                               Version      = known?.Version,
-                                              Pending      = true
+                                              Pending      = true,
+                                              Sent         = entry.Version
                                           };
 
                         Pass.Uploaded++;

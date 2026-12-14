@@ -301,6 +301,14 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             Assert.That((await Stat(a, "/home/pieces.bin"))!.LastModified,  Is.EqualTo(Then));
             Assert.That(pieces.Sha256,                               Is.EqualTo(sha));
 
+            // With the version the replication gave it - the one the feed shows.
+            var api = new MimirApi(pool);
+
+            Assert.That(whole.Version,   Is.Not.Null);
+            Assert.That(pieces.Version,  Is.Not.Null);
+            Assert.That(whole.Version,   Is.EqualTo((await api.GetStateAsync("/home/whole.bin")).State!.Version));
+            Assert.That(pieces.Version,  Is.EqualTo((await api.GetStateAsync("/home/pieces.bin")).State!.Version));
+
             // Only over the version it knows.
             Assert.That(async () => await new MimirApi(pool).UploadAsync("/home/whole.bin", file, bytes.Length, sha, Then, "\"1-1\"", OnlyIfNew: false),
                         Throws.InstanceOf<MimirApiException>().With.Property(nameof(MimirApiException.Status)).EqualTo(System.Net.HttpStatusCode.PreconditionFailed));
@@ -424,7 +432,6 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
-        [Ignore("Known since Phase 12: an upload that no feed showed back yet, removed there before the next pass, is sent again - SyncFolder cannot tell it from an upload a failed server lost.")]
         public async Task Sync_AFolderRemovedThere_FileFirst_IsRemovedHere()
         {
 
@@ -453,6 +460,34 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             Assert.That(File.Exists(Path.Combine(local, "d2", "f.txt")),  Is.False, "the file is removed here");
             Assert.That(Directory.Exists(Path.Combine(local, "d2")),      Is.False, "and its folder");
             Assert.That(await Stat(a, "/home/d2"),                        Is.Null,  "nothing came back there");
+
+        }
+
+        [Test]
+        public async Task Sync_AnUploadChangedThere_BeforeItWasShownBack_ComesDown_WithoutAConflict()
+        {
+
+            var (first, pool, local) = Client("laptop", [ a ]);
+
+            // One pass, as one 'sync' at the prompt does - and then the program ends.
+            WriteLocal(local, "a.txt", "mine");
+            Assert.That((await first.SyncAsync()).Uploaded, Is.EqualTo(1));
+            await first.DisposeAsync();
+
+            // There, before any feed showed the upload back.
+            await Write(a, "/home/a.txt", "changed there");
+
+            var folder = new SyncFolder(new MimirApi(pool), local, "/home");
+            clients.Add(folder);
+
+            var report = await folder.SyncAsync();
+
+            Assert.That(report.Downloaded,            Is.EqualTo(1));
+            Assert.That(report.Conflicts,             Is.Zero);
+            Assert.That(report.Uploaded,              Is.Zero);
+            Assert.That(ReadLocal(local, "a.txt"),    Is.EqualTo("changed there"));
+            Assert.That(await Read(a, "/home/a.txt"), Is.EqualTo("changed there"));
+            Assert.That(Directory.GetFiles(local).Select(Path.GetFileName), Is.EquivalentTo(new[] { "a.txt" }));
 
         }
 

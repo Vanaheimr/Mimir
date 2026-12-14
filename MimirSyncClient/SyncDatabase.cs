@@ -82,6 +82,14 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
         public Boolean       Pending      { get; set; }
 
         /// <summary>
+        /// For a change made here: the version the server that took it gave
+        /// it, where it said so. A server whose state of it comes after that
+        /// has it - and what came after it, which is applied here as any change
+        /// there; one whose state does not lacks it.
+        /// </summary>
+        public SyncVersion?  Sent         { get; set; }
+
+        /// <summary>
         /// Whether the server talked to now does not have that change: it is
         /// sent again.
         /// </summary>
@@ -186,6 +194,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                         ETag         = item.TryGetProperty("etag",      out var etag)      ? etag.GetString()   : null,
                         Version      = item.TryGetProperty("version",   out var version)   ? SyncVersion.Parse(version) : null,
                         Pending      = item.TryGetProperty("pending",   out var pending)   && pending.GetBoolean(),
+                        Sent         = item.TryGetProperty("sent",      out var sent)      ? SyncVersion.Parse(sent) : null,
                         Repush       = item.TryGetProperty("repush",    out var repush)    && repush.GetBoolean()
                     };
                 }
@@ -263,6 +272,15 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                     }
 
                     if (entry.Pending)           writer.WriteBoolean("pending", true);
+
+                    if (entry.Sent is SyncVersion sentVersion)
+                    {
+                        writer.WriteStartObject("sent");
+                        foreach (var counter in sentVersion.Counters)
+                            writer.WriteNumber(counter.Key, counter.Value);
+                        writer.WriteEndObject();
+                    }
+
                     if (entry.Repush)            writer.WriteBoolean("repush",  true);
 
                     writer.WriteEndObject();

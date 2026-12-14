@@ -202,6 +202,14 @@ quota and the SHA-256 are checked once more when it is complete. Uploads are
 their login's alone, 32 at a time; one nothing arrived for in 24 hours is
 given up, and so is every one when the server stops.
 
+**The version of an upload.** With replication, the entry a `PUT` or the
+last piece answers with has the `version` the replication gave the file —
+the one the feed shows for it — where that took no longer than two seconds.
+The feed shows only the last state of a path: an upload and what came after
+it — somebody removed it, changed it — may come as one. By that version a
+client tells it from a server that never had the upload, which it sends the
+file again.
+
 **Quotas.** A login may have one, for its private directory: in
 `users.json` as `"quota"` in bytes, shown in `GET session` as
 `"quota": {"limit": 10737418240, "used": 1234}` (`"limit": null` without one).
@@ -514,7 +522,7 @@ channel carries many requests at once: a feed that waits holds up nothing.
 | `state` | `path` | the state of one file, as `GET sync/state/{path}` |
 | `servers` | — | `servers`: `url`, `name`, `certificate` |
 | `get` | `path` | the file in `data` pieces first, then `length`, `etag`, `sha256` |
-| `put` | `path`, `length`, `sha256`, `modified`, `ifMatch` or `onlyIfNew` | the file in `data` pieces after it; then `entry`: `path`, `type`, `modified`, `size`, `etag`, `sha256` |
+| `put` | `path`, `length`, `sha256`, `modified`, `ifMatch` or `onlyIfNew` | the file in `data` pieces after it; then `entry`: `path`, `type`, `modified`, `size`, `etag`, `sha256` — and `version`, as over HTTP |
 | `mkdir` | `path` | `entry` — 409 `AlreadyExists` where one is |
 | `delete` | `path`, `ifMatch`, `recursive` | `{}` |
 | `move` | `from`, `to`, `ifMatch`, `overwrite` | `entry`, at its new path |

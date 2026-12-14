@@ -267,7 +267,6 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
-        [Ignore("Known since Phase 12: an upload that no feed showed back yet, removed there before the next pass, is sent again - SyncFolder cannot tell it from an upload a failed server lost.")]
         public async Task OverSsh_AFolderRemovedThere_FileFirst_IsRemovedHere()
         {
 

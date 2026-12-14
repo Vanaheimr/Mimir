@@ -603,7 +603,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             Logger.Log(LogLevel.Info, $"'{Peer.Login}' {(existed ? "replaced" : "uploaded")} {path} over SSH ({written.Length} bytes).");
 
-            return [ Pair("entry", EntryOf(written)) ];
+            // With the version the replication gave it, as over HTTP.
+            var recorded = await SyncFeed.RecordedAsync(Replication, View, path, written.Sha256, CancellationToken).ConfigureAwait(false);
+
+            return [ Pair("entry", recorded is null
+                                       ? EntryOf(written)
+                                       : [ .. EntryOf(written), Pair("version", recorded.Version.Counters.Select(counter => Pair(counter.Key, counter.Value)).ToArray()) ]) ];
 
         }
 

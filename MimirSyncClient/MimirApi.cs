@@ -82,12 +82,14 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
     /// <summary>
     /// A file or directory as it is on the server now.
     /// </summary>
+    /// <param name="Version">The version the replication gave an upload, where the server says so.</param>
     public sealed record RemoteEntry(String          Path,
                                      Boolean         IsDirectory,
                                      Int64           Size,
                                      DateTimeOffset  Modified,
                                      String?         ETag,
-                                     String?         Sha256);
+                                     String?         Sha256,
+                                     SyncVersion?    Version = null);
 
     /// <summary>
     /// A file that came down.
@@ -778,7 +780,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                     Number(Entry, "size") ?? 0,
                     SyncWire.Time(Entry, "modified") ?? DateTimeOffset.MinValue,
                     Text(Entry, "etag"),
-                    SyncWire.Bytes(Entry, "sha256") is Byte[] sha256 ? Convert.ToHexStringLower(sha256) : null);
+                    SyncWire.Bytes(Entry, "sha256") is Byte[] sha256 ? Convert.ToHexStringLower(sha256) : null,
+                    Map(Entry, "version") is Dictionary<String, Object?> version
+                        ? SyncVersion.Of(version.Select(counter => new KeyValuePair<String, Int64>(counter.Key, Number(version, counter.Key) ?? 0)))
+                        : null);
 
         private static IReadOnlyList<SyncServer> ServersOf(Dictionary<String, Object?> Result)
         {
@@ -839,7 +844,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.SyncClient
                     JSON.TryGetProperty("size",    out var size)    ? size.GetInt64()    : 0,
                     ParseTime(JSON.GetProperty("modified").GetString()) ?? DateTimeOffset.MinValue,
                     JSON.TryGetProperty("etag",    out var etag)    ? etag.GetString()   : null,
-                    JSON.TryGetProperty("sha256",  out var sha256)  ? sha256.GetString() : null);
+                    JSON.TryGetProperty("sha256",  out var sha256)  ? sha256.GetString() : null,
+                    JSON.TryGetProperty("version", out var version) ? SyncVersion.Parse(version) : null);
 
         internal static DateTimeOffset? ParseTime(String? Text)
 

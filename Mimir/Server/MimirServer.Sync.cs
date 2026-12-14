@@ -587,7 +587,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             return JSONResponse(Request,
                                 HTTPStatusCode.OK,
-                                EntryJSON(written),
+                                WithVersion(EntryJSON(written), await SyncFeed.RecordedAsync(Options.Replication, FileSystem.For(Who.Account), Upload.Path, written.Sha256, Request.CancellationToken).ConfigureAwait(false)),
                                 response => {
                                     response.ETag = written.ETag;
                                     response.Set("Upload-Offset",    Upload.Offset.ToString(CultureInfo.InvariantCulture));
