@@ -97,7 +97,12 @@ Clients that are no browser send their login with every request, as HTTP
 Basic — and only they are challenged for it, so that no browser shows its own
 password dialog; a `401` to a browser challenges for `MimirSession`, the
 sign-in of `POST session`, for which browsers have no dialog. Five wrong passwords from an address are free; after that it
-waits, doubling up to a quarter of an hour. A request that changes something
+waits, doubling up to a quarter of an hour. An IPv6 address counts with its
+whole /64, as one machine has all of it; and only time forgets the count, not
+a right password - else a login of one's own would clear it between two
+guesses at another's. Given to `MimirSshServer` as well, the same brake counts
+wrong one-time passwords over SSH, and an address that has to wait gets no SSH
+connection until then. A request that changes something
 is refused when a browser says it comes from another site (`Sec-Fetch-Site`,
 `Origin`). Files are shown in the browser only where that runs nothing —
 pictures, sound, video, plain text — and always in a sandbox; everything else

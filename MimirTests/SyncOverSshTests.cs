@@ -242,6 +242,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             await view.WriteAsync(VirtualPath.Parse("/home/there.txt"), new MemoryStream(Encoding.UTF8.GetBytes("from the server")), Overwrite: true);
             await view.WriteAsync(VirtualPath.Parse("/home/big-there.bin"), new MemoryStream(big), Overwrite: true);
 
+            // The feed is the journal, which records a change after it is made.
+            await a.Replicator.SettleAsync();
+
             report = await folder.SyncAsync();
 
             Assert.That(report.Problems,    Is.Zero);

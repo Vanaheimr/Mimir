@@ -158,9 +158,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             await b.Replicator.SyncAsync();
         }
 
-        private static async Task<(HttpStatusCode Status, String Body)> Get(Node Node, String Login, String Totp, String Path = "api/v1/session")
+        private static async Task<(HttpStatusCode Status, String Body)> Get(Node Node, String Login, String Totp, String Path = "api/v1/session", Uri? Base = null)
         {
-            using var http    = new HttpClient { BaseAddress = Node.Base };
+            using var http    = new HttpClient { BaseAddress = Base ?? Node.Base };
             using var request = new HttpRequestMessage(HttpMethod.Get, Path);
             request.Headers.TryAddWithoutValidation("Authorization", HTTPTOTPAuthentication.Create(Login, Totp).HTTPText);
             using var response = await http.SendAsync(request);
@@ -273,6 +273,82 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
             Assert.That(async () => await (await Connect(HermodTotpKeyboardInteractive.Answer(wrong), null)).DisposeAsync(),                  Throws.Exception);
             Assert.That(async () => await (await Connect(null, binding => SshSessionBoundTotp.Generate(wrong, binding))).DisposeAsync(),     Throws.Exception);
+
+        }
+
+        [Test]
+        public async Task OverSSH_WrongOneTimePasswords_AreThrottled_TogetherWithTheAPI()
+        {
+
+            var config = a.Replicator.Totp.Generate("alice");
+
+            await using var ssh = await MimirSshServer.Start(new MimirSshServerOptions {
+                                                                 FileSystem  = a.FileSystem,
+                                                                 Keys        = a.SshKeys,
+                                                                 Totp        = a.Replicator.Totp,
+                                                                 HostKey     = SshHostKey.GenerateEd25519(),
+                                                                 Port        = 0,
+                                                                 Throttle    = a.Server.Throttle
+                                                             });
+
+            ValueTask<SSHClient> Connect(TOTPConfig Config)
+
+                => SSHClient.Connect("127.0.0.1",
+                                     IPPort.Parse(ssh.Port),
+                                     new SSHClientOptions {
+                                         Username             = User_Id.Parse("alice"),
+                                         KeyboardInteractive  = HermodTotpKeyboardInteractive.Answer(Config),
+                                         VerifyHostKey        = blob => blob.AsSpan().SequenceEqual(ssh.HostPublicKey.Blob)
+                                     });
+
+            var wrong = new TOTPConfig("a-secret-that-is-not-alices-0123");
+
+            // Over the same address as SSH: "localhost" may well be ::1.
+            var overIPv4 = new Uri($"http://127.0.0.1:{a.Server.Port}/");
+
+            // Guesses over HTTP and over SSH, each on a connection of its own:
+            // one brake counts them all.
+            for (var i = 0; i < LoginThrottle.FreeAttempts - 1; i++)
+                Assert.That((await Get(a, "alice", "AAAAAAAAAAAA", Base: overIPv4)).Status, Is.EqualTo(HttpStatusCode.Unauthorized), $"guess {i + 1} over HTTP");
+
+            Assert.That(async () => await (await Connect(wrong)).DisposeAsync(), Throws.Exception, "the last free guess, over SSH");
+
+            Assert.That(a.Server.Throttle.IsBlocked("127.0.0.1", out _), Is.True, "the guess over SSH counted");
+
+            // Now even the right one-time password waits - over SSH, where the
+            // connection is closed at once, and over HTTP.
+            Assert.That(async () => await (await Connect(config)).DisposeAsync(), Throws.Exception, "the right one, over SSH, while the address waits");
+            Assert.That((await Get(a, "alice", HermodTotpKeyboardInteractive.Generate(config), Base: overIPv4)).Status, Is.EqualTo((HttpStatusCode) 429));
+
+        }
+
+        [Test]
+        public async Task OverSSH_AKeyboardInteractiveThatAsksNothing_CountsForNothing()
+        {
+
+            // alice has no one-time password secret: keyboard-interactive
+            // fails without a question - as OpenSSH tries it by itself once
+            // its keys are not taken. No guess, so no count.
+            await using var ssh = await MimirSshServer.Start(new MimirSshServerOptions {
+                                                                 FileSystem  = a.FileSystem,
+                                                                 Keys        = a.SshKeys,
+                                                                 Totp        = a.Replicator.Totp,
+                                                                 HostKey     = SshHostKey.GenerateEd25519(),
+                                                                 Port        = 0,
+                                                                 Throttle    = a.Server.Throttle
+                                                             });
+
+            for (var i = 0; i < LoginThrottle.FreeAttempts + 1; i++)
+                Assert.That(async () => await (await SSHClient.Connect("127.0.0.1",
+                                                                         IPPort.Parse(ssh.Port),
+                                                                         new SSHClientOptions {
+                                                                             Username             = User_Id.Parse("alice"),
+                                                                             KeyboardInteractive  = (challenge, token) => ValueTask.FromResult(new[] { "000000" }),
+                                                                             VerifyHostKey        = blob => blob.AsSpan().SequenceEqual(ssh.HostPublicKey.Blob)
+                                                                         })).DisposeAsync(),
+                            Throws.Exception);
+
+            Assert.That(a.Server.Throttle.IsBlocked("127.0.0.1", out _), Is.False);
 
         }
 

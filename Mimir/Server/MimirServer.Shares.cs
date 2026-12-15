@@ -329,8 +329,6 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             }
 
-            throttle.Succeeded(address);
-
             var until = Now + Options.SessionIdleTimeout;
 
             return NoContent(Request,

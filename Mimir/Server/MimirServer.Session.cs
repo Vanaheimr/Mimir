@@ -147,8 +147,6 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             }
 
-            throttle.Succeeded(address);
-
             var session = Sessions.Create(account, address);
 
             Options.Logger.Log(LogLevel.Info, $"'{account.Login}' signed in from {address}.");
@@ -290,8 +288,6 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 }
 
-                throttle.Succeeded(address);
-
                 Who = new Authenticated(totpAccount, null, "totp");
                 return null;
 
@@ -347,8 +343,6 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 return Refused(Request, "Wrong login or password.");
 
             }
-
-            throttle.Succeeded(address);
 
             Account = account;
             return null;

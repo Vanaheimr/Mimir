@@ -129,6 +129,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public TimeProvider?               Clock               { get; init; }
 
         /// <summary>
+        /// The brake on guessing passwords, one-time passwords and secrets: one
+        /// of its own unless given - the same as the SSH server's, so that
+        /// guesses over one count over the other.
+        /// </summary>
+        public LoginThrottle?              Throttle            { get; init; }
+
+        /// <summary>
         /// The links for people without a login: none, and kept in memory
         /// only, unless given.
         /// </summary>
@@ -189,6 +196,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
         #region Properties
+
+        /// <summary>
+        /// The brake on guessing passwords and secrets at this server - to give
+        /// the SSH server as well, so that guesses over one count over the other.
+        /// </summary>
+        public LoginThrottle Throttle
+            => throttle;
 
         /// <summary>
         /// What the server was started with.
@@ -253,7 +267,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             this.HTTPServer  = HTTPServer;
             this.Frontend    = Frontend;
             this.Sessions    = new SessionStore(Options.SessionIdleTimeout, Options.SessionMaxAge, Options.Clock);
-            this.throttle    = new LoginThrottle(Options.Clock);
+            this.throttle    = Options.Throttle ?? new LoginThrottle(Options.Clock);
             this.Uploads     = new UploadTable(Options.UploadIdleTimeout, Options.Clock);
 
         }

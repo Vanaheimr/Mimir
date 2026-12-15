@@ -110,6 +110,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public Replicator?                 Replication          { get; init; }
 
         /// <summary>
+        /// The brake on guessing one-time passwords: one of its own unless
+        /// given - the same as the HTTP server's, so that guesses over one
+        /// count over the other. A wrong one-time password counts against the
+        /// address; an address that has to wait gets no connection until then.
+        /// A key that is not taken counts for nothing: a client tries every
+        /// key it has.
+        /// </summary>
+        public LoginThrottle?              Throttle             { get; init; }
+
+        /// <summary>
         /// Whether every login with a key or one-time passwords gets the sync
         /// subsystem, <c>mimir-sync@graphdefined.com</c> - the default.
         /// </summary>
@@ -307,6 +317,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private          Int32                                         lastId;
         private          SshServer?                                    sshServer;
         private readonly MimirSyncSubsystem?                           sync;
+        private readonly LoginThrottle                                 throttle;
 
         #endregion
 
@@ -356,6 +367,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             this.Options        = Options;
             this.HostPublicKey  = SshPublicKey.FromHostKey(Options.HostKey);
+            this.throttle       = Options.Throttle ?? new LoginThrottle();
             this.sync           = Options.Sync
                                       ? new MimirSyncSubsystem(Options.FileSystem, Options.Replication, Options.Logger)
                                       : null;
@@ -379,6 +391,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var sshServer  = new SshServer(new SshServerOptions {
                                  HostKeys             = [ Options.HostKey ],
                                  Authenticator        = new Authenticator(Options),
+                                 AuthorizeConnection  = server.AuthorizeConnection,
                                  AuthorizeSession     = server.AuthorizeSession,
                                  ShellHandler         = Options.ShellHandler is not null ? server.ServeShellAsync : null,
                                  SftpSessions         = Options.Sftp ? server.OpenSftpAsync : null,
@@ -678,6 +691,36 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region (private) AuthorizeConnection(Peer, Local)
+
+        /// <summary>
+        /// A connection from an address that guessed one-time passwords wrong
+        /// too often - over SSH or HTTP - is closed until it has waited.
+        /// </summary>
+        private String? AuthorizeConnection(IPSocket?  Peer,
+                                            IPSocket?  Local)
+
+            => Peer is IPSocket peer &&
+               throttle.IsBlocked(peer.IPAddress.ToString(), out var wait)
+                   ? $"too many wrong passwords from there - {Math.Ceiling(wait.TotalSeconds):0} s to wait"
+                   : null;
+
+        #endregion
+
+        #region (private static) AddressOf(Endpoint)
+
+        /// <summary>
+        /// The address of "address:port" as the SSH server writes it - an IPv6
+        /// one in brackets - for the brake.
+        /// </summary>
+        private static String AddressOf(String Endpoint)
+        {
+            var colon = Endpoint.LastIndexOf(':');
+            return colon > 0 ? Endpoint[..colon] : Endpoint;
+        }
+
+        #endregion
+
         #region (private) Audited(Event)
 
         /// <summary>
@@ -695,6 +738,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 case AuthenticationSucceededEvent signedIn:
                     Options.Logger.Log(LogLevel.Info, $"'{signedIn.Username}' signed in over SSH{from} with {String.Join(" and ", signedIn.Methods)}.");
+                    break;
+
+                // A secret that was guessed wrong - not a key that was not
+                // taken, as a client tries every key it has, nor a
+                // keyboard-interactive that asked nothing, which OpenSSH tries
+                // by itself once its keys are not taken.
+                case AuthMethodFailedEvent failed when Event.PeerEndpoint is String peer &&
+                                                       (failed.Method is SshSessionBoundTotp.MethodName or "password" ||
+                                                        failed.Method == UserAuthentication.KeyboardInteractiveMethod &&
+                                                        Options.FileSystem.Accounts.Find(failed.Username.ToString()) is not null &&
+                                                        Options.Totp?.Of(failed.Username.ToString()) is TOTPConfig { TLSChannelBinding: not true }):
+                    throttle.Failed(AddressOf(peer));
+                    Options.Logger.Log(LogLevel.Info, $"Somebody{from} could not sign in over SSH as '{failed.Username}' with {failed.Method}.");
                     break;
 
                 case AuthMethodFailedEvent failed:

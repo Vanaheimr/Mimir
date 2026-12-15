@@ -80,8 +80,6 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                    }
 
-                   throttle.Succeeded(address);
-
                    try
                    {
                        return await Handler(request, replicator, peer).ConfigureAwait(false);

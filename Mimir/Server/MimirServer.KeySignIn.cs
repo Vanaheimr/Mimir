@@ -222,8 +222,6 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             }
 
-            throttle.Succeeded(address);
-
             var signedIn  = FileSystem.Accounts.Find(login)!;
             var session   = Sessions.Create(signedIn, address, blob);
 

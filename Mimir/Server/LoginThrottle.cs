@@ -37,8 +37,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// behind every guess, and the length of the passwords the server makes up.
     /// </para>
     /// <para>
-    /// A right password clears the address's count; a quarter of an hour
-    /// without a wrong one forgets it.
+    /// An IPv6 address counts with its /64: a network is handed out whole to
+    /// one customer, and every address of it to a single machine, so that the
+    /// 2^64 addresses of one attacker would otherwise be 2^64 fresh starts. An
+    /// IPv4 address written as IPv6 (::ffff:192.0.2.7) counts as itself.
+    /// </para>
+    /// <para>
+    /// Only a quarter of an hour without a wrong one forgets the count - a
+    /// right password does not: otherwise anybody with a login of their own
+    /// could clear it between two guesses at somebody else's.
+    /// </para>
+    /// <para>
+    /// One brake for everything that takes a secret - HTTP and SSH alike, where
+    /// both are given the same: guesses over one count over the other.
     /// </para>
     /// </remarks>
     /// <param name="Clock">What time it is - the system's, but for tests.</param>
@@ -74,14 +85,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             RetryAfter = TimeSpan.Zero;
 
-            if (!failures.TryGetValue(Address, out var entry))
+            var key = KeyOf(Address);
+
+            if (!failures.TryGetValue(key, out var entry))
                 return false;
 
             var now = clock.GetUtcNow();
 
             if (now - entry.Last >= MaxDelay)
             {
-                failures.TryRemove(Address, out _);
+                failures.TryRemove(key, out _);
                 return false;
             }
 
@@ -97,7 +110,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
-        #region Failed(Address) / Succeeded(Address)
+        #region Failed(Address)
 
         /// <summary>
         /// The address gave a wrong password.
@@ -107,7 +120,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var now = clock.GetUtcNow();
 
-            failures.AddOrUpdate(Address,
+            failures.AddOrUpdate(KeyOf(Address),
                                  _        => (1, now),
                                  (_, old) => (now - old.Last >= MaxDelay ? 1 : old.Failures + 1, now));
 
@@ -120,12 +133,37 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         }
 
-        /// <summary>
-        /// The address gave the right password.
-        /// </summary>
-        public void Succeeded(String Address)
 
-            => failures.TryRemove(Address, out _);
+        #endregion
+
+        #region (static) KeyOf(Address)
+
+        /// <summary>
+        /// What an address counts as: an IPv6 address as its /64, an IPv4
+        /// address - also one written as IPv6 - as itself, and what is no
+        /// address as it is written.
+        /// </summary>
+        public static String KeyOf(String Address)
+        {
+
+            // Hermod writes "::1" as "[::1]", and every other IPv6 address
+            // with all its zeros, an interface perhaps after a '%'.
+            if (!System.Net.IPAddress.TryParse(Address.Trim().TrimStart('[').TrimEnd(']'), out var address))
+                return Address;
+
+            if (address.IsIPv4MappedToIPv6)
+                return address.MapToIPv4().ToString();
+
+            if (address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6)
+                return address.ToString();
+
+            var bytes = address.GetAddressBytes();
+
+            Array.Clear(bytes, 8, 8);
+
+            return $"{new System.Net.IPAddress(bytes)}/64";
+
+        }
 
         #endregion
 

@@ -279,6 +279,15 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             using (var right = await Alice().GetAsync(List("/")))
                 Assert.That(right.StatusCode, Is.EqualTo(HttpStatusCode.OK));
 
+            // A right password clears nothing - or a login of one's own would
+            // clear the count between two guesses at another's: the next wrong
+            // one counts on, and the one after it waits.
+            using (var wrongAgain = await client.GetAsync(List("/")))
+                Assert.That(wrongAgain.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+
+            using (var blockedAgain = await client.GetAsync(List("/")))
+                Assert.That(blockedAgain.StatusCode, Is.EqualTo((HttpStatusCode) 429));
+
         }
 
         [Test]
