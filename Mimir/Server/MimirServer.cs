@@ -60,6 +60,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public X509Certificate2?           Certificate         { get; init; }
 
         /// <summary>
+        /// The certificate with the intermediates that lead to it, asked anew
+        /// at every TLS handshake - one that is renewed under the running
+        /// server, from an ACME certificate authority. Where it gives none,
+        /// <see cref="Certificate"/> is shown; it needs one as well.
+        /// </summary>
+        public Func<ServerCertificateChain?>?  CertificateChain  { get; init; }
+
+        /// <summary>
+        /// What answers the tls-alpn-01 validations of an ACME certificate
+        /// authority on the server's own port (RFC 8737): a handshake that
+        /// offers acme-tls/1 is its, every other one the server's.
+        /// </summary>
+        public Hermod.ACME.TLSALPN01ChallengeResponder?  TLSALPN01Responder  { get; init; }
+
+        /// <summary>
         /// Where the frontend is served from: null for the bundle built into
         /// this library, a directory - the webpack output - while working on it.
         /// </summary>
@@ -289,6 +304,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                          MaxHTTPBodySize:            Options.MaxUploadSize,
                                          BodyReadTimeout:            Options.UploadTimeout
                                      ).ConfigureAwait(false);
+
+            if (certificate is not null && Options.CertificateChain is Func<ServerCertificateChain?> chain)
+                httpServer.ServerCertificateChainSelector = (tcpServer, tcpClient) => chain();
+
+            if (certificate is not null && Options.TLSALPN01Responder is not null)
+                httpServer.TLSALPN01Responder = Options.TLSALPN01Responder;
 
             var server       = new MimirServer(Options, httpServer, content.Description);
 

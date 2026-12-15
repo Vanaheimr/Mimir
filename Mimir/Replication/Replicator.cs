@@ -1816,8 +1816,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #region (private) ClientOf(Loop)
 
         /// <summary>
-        /// The HTTP client for the peer: one that trusts its certificate where
-        /// it has a fingerprint, and what the system trusts otherwise.
+        /// The HTTP client for the peer: one that trusts what the system
+        /// trusts, and its certificate besides where it has a fingerprint.
         /// </summary>
         private static HttpClient ClientOf(PeerLoop Loop)
         {
@@ -1835,16 +1835,37 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                };
 
                 handler.SslOptions.RemoteCertificateValidationCallback = (sender, certificate, chain, errors) =>
-                    pinned is null
-                        ? errors == SslPolicyErrors.None
-                        : certificate is not null &&
-                          CryptographicOperations.FixedTimeEquals(Convert.FromHexString(pinned), SHA256.HashData(certificate.GetRawCertData()));
+                    Trusts(pinned, certificate, errors);
 
                 return Loop.Client = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
 
             }
 
         }
+
+        #endregion
+
+        #region (internal static) Trusts(Pinned, Certificate, Errors)
+
+        /// <summary>
+        /// Whether a peer's certificate is taken: one the system trusts for the
+        /// peer's name, or the very one whose SHA-256 was pinned.
+        /// </summary>
+        /// <remarks>
+        /// Both, and not the pin alone, as a sync client does it: a peer that
+        /// had a self-signed certificate and gets one from an ACME certificate
+        /// authority - which renews it every few weeks - is still taken. The
+        /// pin is what lets a certificate in that nobody vouches for; it keeps
+        /// none out that somebody the system trusts vouches for.
+        /// </remarks>
+        internal static Boolean Trusts(String?                       Pinned,
+                                       System.Security.Cryptography.X509Certificates.X509Certificate?  Certificate,
+                                       SslPolicyErrors               Errors)
+
+            => Errors == SslPolicyErrors.None ||
+               (Pinned is not null &&
+                Certificate is not null &&
+                CryptographicOperations.FixedTimeEquals(Convert.FromHexString(Pinned), SHA256.HashData(Certificate.GetRawCertData())));
 
         #endregion
 

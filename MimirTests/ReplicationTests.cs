@@ -600,6 +600,35 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         }
 
+        /// <summary>
+        /// A peer's certificate: the pinned one, or one the system trusts -
+        /// as a sync client takes it - so that a peer that gets its
+        /// certificates from an ACME certificate authority stays a peer.
+        /// </summary>
+        [Test]
+        public void APeersCertificate_IsThePinnedOne_OrOneTheSystemTrusts()
+        {
+
+            using var key          = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            using var certificate  = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=b.example.org", key, HashAlgorithmName.SHA256).
+                                         CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+
+            var pin    = Convert.ToHexStringLower(SHA256.HashData(certificate.RawData));
+            var other  = new String('a', 64);
+            var none   = System.Net.Security.SslPolicyErrors.None;
+            var bad    = System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors;
+
+            Assert.Multiple(() => {
+                Assert.That(Replicator.Trusts(null,  certificate, none), Is.True,  "no pin: what the system trusts");
+                Assert.That(Replicator.Trusts(null,  certificate, bad),  Is.False, "no pin: nothing else");
+                Assert.That(Replicator.Trusts(pin,   certificate, bad),  Is.True,  "the pinned one, which nobody vouches for");
+                Assert.That(Replicator.Trusts(other, certificate, bad),  Is.False, "another one nobody vouches for");
+                Assert.That(Replicator.Trusts(other, certificate, none), Is.True,  "pinned another, but the system trusts this one: a renewed ACME certificate");
+                Assert.That(Replicator.Trusts(pin,   null,        bad),  Is.False, "none at all");
+            });
+
+        }
+
         [Test]
         public async Task Running_AChangeArrives_WithoutBeingAsked()
         {

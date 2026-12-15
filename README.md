@@ -265,7 +265,9 @@ that what a server had is not taken for a change made since.
 
 **The peers.** `peers.json` — beside `users.json`, and as secret as it — has
 for every peer its name, URL, the secret both share, and, for a self-signed
-certificate, its SHA-256 to pin it. `GET /api/v1/replication/log?since=&max=&wait=`
+certificate, its SHA-256 to pin it. A pinned peer is taken with a certificate
+the system trusts as well, as a sync client does it: one that changed over to
+a certificate from Let's Encrypt, renewed every few weeks, stays a peer. `GET /api/v1/replication/log?since=&max=&wait=`
 and `GET /api/v1/replication/content/{sha256}` are for them only, with
 `Authorization: Bearer <secret>` — never for a login — and are `404` on a
 server without peers. A peer is trusted with everything: it may change every
