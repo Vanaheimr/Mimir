@@ -18,6 +18,7 @@
 #region Usings
 
 using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 
 using org.GraphDefined.Vanaheimr.Hermod;
@@ -59,6 +60,61 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             await server.DisposeAsync();
         }
 
+
+        [Test]
+        public void OneAddress_Has100ConnectionsAtMost_ByDefault()
+
+            => Assert.That(server.HTTPServer.MaxConnectionsPerAddress, Is.EqualTo(MimirServerOptions.DefaultMaxConnectionsPerAddress).And.EqualTo(100));
+
+        /// <summary>
+        /// One address holding as many connections as it may gets no further one - not
+        /// even for a request -, until one of them has ended.
+        /// </summary>
+        [Test]
+        [CancelAfter(20000)]
+        public async Task OneAddress_GetsNoMoreConnections_ThanItMayHave(CancellationToken CancellationToken)
+        {
+
+            await using var limited = await MimirServer.Start(new MimirServerOptions {
+                                                                  FileSystem                = new VirtualFileSystem(new Accounts(null), new MountTable(null), _ => new MemoryStorage(), _ => new MemoryStorage()),
+                                                                  ListenAddress             = IPvXAddress.Localhost,
+                                                                  Port                      = 0,
+                                                                  MaxConnectionsPerAddress  = 2
+                                                              });
+
+            using var http = new HttpClient(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.Zero }) {
+                                 BaseAddress = new Uri($"http://127.0.0.1:{limited.Port}/")
+                             };
+
+            using var first  = new TcpClient(AddressFamily.InterNetwork);
+            using var second = new TcpClient(AddressFamily.InterNetwork);
+            await first. ConnectAsync(System.Net.IPAddress.Loopback, limited.Port, CancellationToken);
+            await second.ConnectAsync(System.Net.IPAddress.Loopback, limited.Port, CancellationToken);
+
+            Assert.That(async () => await http.GetAsync("api/v1/status", CancellationToken), Throws.InstanceOf<HttpRequestException>(), "a third");
+
+            first.Dispose();
+
+            // Once the server has seen the first one go.
+            HttpResponseMessage? response = null;
+
+            while (response is null)
+            {
+                try
+                {
+                    response = await http.GetAsync("api/v1/status", CancellationToken);
+                }
+                catch (HttpRequestException)
+                {
+                    await Task.Delay(50, CancellationToken);
+                }
+            }
+
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "a third, once the first has ended");
+
+            response.Dispose();
+
+        }
 
         [Test]
         public async Task Status_SaysWhoTheServerIs()

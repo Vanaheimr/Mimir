@@ -102,7 +102,10 @@ whole /64, as one machine has all of it; and only time forgets the count, not
 a right password - else a login of one's own would clear it between two
 guesses at another's. Given to `MimirSshServer` as well, the same brake counts
 wrong one-time passwords over SSH, and an address that has to wait gets no SSH
-connection until then. A request that changes something
+connection until then. One address has at most 100 connections open at once
+(`MaxConnectionsPerAddress`, an IPv6 one again with its /64), so that it cannot
+hold all there are; over SSH, at most 3 that have not signed in yet.
+A request that changes something
 is refused when a browser says it comes from another site (`Sec-Fetch-Site`,
 `Origin`). Files are shown in the browser only where that runs nothing —
 pictures, sound, video, plain text — and always in a sandbox; everything else

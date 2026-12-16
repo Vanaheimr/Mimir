@@ -113,6 +113,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public TimeSpan                    UploadTimeout       { get; init; } = TimeSpan.FromHours(12);
 
         /// <summary>
+        /// How many connections one address may have open at once - an IPv6
+        /// address counted by its /64, which its host picks any of at will -;
+        /// null for no limit but Hermod's 8192 for all of them together. Without
+        /// it, one address could hold all 8192 and lock everybody else out. A
+        /// browser opens six at most to one server, so 100 leave room for a
+        /// dozen or so behind one NAT.
+        /// </summary>
+        public UInt32?                     MaxConnectionsPerAddress  { get; init; } = DefaultMaxConnectionsPerAddress;
+
+        /// <summary>
+        /// The default of <see cref="MaxConnectionsPerAddress"/>.
+        /// </summary>
+        public const UInt32                DefaultMaxConnectionsPerAddress  = 100;
+
+        /// <summary>
         /// How long an upload sent in pieces waits for its next piece before
         /// it is given up, and what arrived of it thrown away.
         /// </summary>
@@ -318,6 +333,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                          MaxHTTPBodySize:            Options.MaxUploadSize,
                                          BodyReadTimeout:            Options.UploadTimeout
                                      ).ConfigureAwait(false);
+
+            // Set as soon as the server listens, as the certificate chain below is:
+            // a connection it takes before this line is not counted.
+            httpServer.MaxConnectionsPerAddress = Options.MaxConnectionsPerAddress;
 
             if (certificate is not null && Options.CertificateChain is Func<ServerCertificateChain?> chain)
                 httpServer.ServerCertificateChainSelector = (tcpServer, tcpClient) => chain();
