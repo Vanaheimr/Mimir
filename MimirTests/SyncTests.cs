@@ -97,9 +97,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             Directory.CreateDirectory(Path.Combine(root, "homes"));
 
             accounts = new Accounts(null);
-            accounts.Add("alice", "a", [ "family" ]);
-            accounts.Add("bob",   "b");
-            accounts.Add("root",  "r", [ "admins" ]);
+            accounts.Add("alice", "alices-password", [ "family" ]);
+            accounts.Add("bob",   "bobs-password");
+            accounts.Add("root",  "roots-password", [ "admins" ]);
 
             mounts = new MountTable(null);
             mounts.Add(P("/team"),   "team",   null, [ new MountGrant("@family", Access.Write) ]);
@@ -243,7 +243,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             var fromAlice  = alice.ChangesSince(null).Cursor;
             var fromBob    = bob.  ChangesSince(null).Cursor;
 
-            accounts.SetPassword("alice", "another");
+            accounts.SetPassword("alice", "another password");
             accounts.SetQuota   ("alice", 1000);
 
             Assert.That(Seen(alice.ChangesSince(fromAlice)), Is.Empty, "a password or a quota changes nothing alice sees");

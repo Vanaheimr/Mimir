@@ -71,8 +71,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         {
 
             accounts = new Accounts(null);
-            accounts.Add("alice", "a", [ "family" ]);
-            accounts.Add("bob",   "b");
+            accounts.Add("alice", "alices-password", [ "family" ]);
+            accounts.Add("bob",   "bobs-password");
 
             mounts = new MountTable(null);
             mounts.Add(P("/photos"),   "photos",   null, [ new MountGrant("@family", Access.Write), new MountGrant("*", Access.Read) ]);

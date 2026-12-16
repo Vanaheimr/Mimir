@@ -91,6 +91,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public const Int32 MaxNameLength = 32;
 
         /// <summary>
+        /// The fewest characters a password has: twelve. A server on the
+        /// Internet is guessed at by everybody, and its brake on guessing only
+        /// slows one address down - against many it is the length.
+        /// </summary>
+        public const Int32 MinPasswordLength = 12;
+
+        /// <summary>
         /// A hash to verify against when there is no login of the given name,
         /// so that an unknown name takes as long to refuse as a wrong password.
         /// </summary>
@@ -259,7 +266,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// A new login.
         /// </summary>
         /// <param name="Login">Its name.</param>
-        /// <param name="Password">Its password; null for one that cannot sign in with a password.</param>
+        /// <param name="Password">Its password, of <see cref="MinPasswordLength"/> characters at least; null for one that cannot sign in with a password.</param>
         /// <param name="Groups">The groups it is in.</param>
         public Account Add(String                Login,
                            String?               Password,
@@ -268,6 +275,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             if (!IsName(Login, out var problem))
                 throw new ArgumentException(problem, nameof(Login));
+
+            if (Password is not null && !IsPassword(Password, out var tooShort))
+                throw new ArgumentException(tooShort, nameof(Password));
 
             var groups = CheckedGroups(Groups);
 
@@ -303,10 +313,41 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public Account SetPassword(String   Login,
                                    String?  Password)
+        {
 
-            => Change(Login, account => account with {
-                                            Password = Password is not null ? SecurePassword.Create(Password) : (SecurePassword?) null
-                                        });
+            if (Password is not null && !IsPassword(Password, out var tooShort))
+                throw new ArgumentException(tooShort, nameof(Password));
+
+            return Change(Login, account => account with {
+                                                Password = Password is not null ? SecurePassword.Create(Password) : (SecurePassword?) null
+                                            });
+
+        }
+
+        #endregion
+
+        #region (static) IsPassword(Password, out Problem)
+
+        /// <summary>
+        /// Whether the text may be a new password: <see cref="MinPasswordLength"/>
+        /// characters at least, counted as people count them - an emoji is one.
+        /// What a login has already is not asked again.
+        /// </summary>
+        /// <param name="Password">The password.</param>
+        /// <param name="Problem">Why not, without the password itself.</param>
+        public static Boolean IsPassword(String                                           Password,
+                                         [System.Diagnostics.CodeAnalysis.NotNullWhen(false)] out String?  Problem)
+        {
+
+            var length = new System.Globalization.StringInfo(Password).LengthInTextElements;
+
+            Problem = length < MinPasswordLength
+                          ? $"A password has {MinPasswordLength} characters at least; this one has {length}."
+                          : null;
+
+            return Problem is null;
+
+        }
 
         #endregion
 

@@ -146,9 +146,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
             accounts.Changed += changed.Add;
 
-            accounts.Add        ("alice", "a password");
+            accounts.Add        ("alice", "a long password");
             accounts.SetGroups  ("alice", [ "admins" ]);
-            accounts.SetPassword("alice", "another");
+            accounts.SetPassword("alice", "another password");
             accounts.Remove     ("alice");
             accounts.Remove     ("alice");
 
@@ -190,8 +190,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             aliceKey   = SshHostKey.GenerateEd25519();
             bobKey     = SshHostKey.GenerateEd25519();
 
-            accounts.Add("alice", "a password", [ "admins" ]);
-            accounts.Add("bob",   "a password", [ "family" ]);
+            accounts.Add("alice", "a long password", [ "admins" ]);
+            accounts.Add("bob",   "a long password", [ "family" ]);
 
             keys.TryAuthorize("alice", SshPublicKey.FromHostKey(aliceKey).ToAuthorizedKeyLine(), out _, out _);
             keys.TryAuthorize("bob",   SshPublicKey.FromHostKey(bobKey).  ToAuthorizedKeyLine(), out _, out _);

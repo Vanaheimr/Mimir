@@ -92,13 +92,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         {
 
             var accounts = new Accounts(null);
-            accounts.Add("alice", "secret");
+            accounts.Add("alice", "a secret password");
             accounts.Add("nopass", null);
 
-            Assert.That(accounts.Authenticate("alice",   "secret")?.Login, Is.EqualTo("alice"));
-            Assert.That(accounts.Authenticate("alice",   "Secret"),        Is.Null);
+            Assert.That(accounts.Authenticate("alice",   "a secret password")?.Login, Is.EqualTo("alice"));
+            Assert.That(accounts.Authenticate("alice",   "A secret password"),        Is.Null);
             Assert.That(accounts.Authenticate("alice",   ""),              Is.Null);
-            Assert.That(accounts.Authenticate("nobody",  "secret"),        Is.Null);
+            Assert.That(accounts.Authenticate("nobody",  "a secret password"),        Is.Null);
             Assert.That(accounts.Authenticate("nopass",  "anything"),      Is.Null);
 
         }
@@ -108,11 +108,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         {
 
             var accounts = new Accounts(Path.Combine(directory, "users.json"));
-            accounts.Add("alice", "old");
+            accounts.Add("alice", "the old password");
 
-            accounts.SetPassword("alice", "new");
-            Assert.That(accounts.Authenticate("alice", "old"), Is.Null);
-            Assert.That(accounts.Authenticate("alice", "new"), Is.Not.Null);
+            accounts.SetPassword("alice", "the new password");
+            Assert.That(accounts.Authenticate("alice", "the old password"), Is.Null);
+            Assert.That(accounts.Authenticate("alice", "the new password"), Is.Not.Null);
 
             accounts.SetGroups("alice", [ "team" ]);
             Assert.That(accounts.Find("alice")!.IsIn("team"), Is.True);
@@ -128,12 +128,38 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         {
 
             var accounts = new Accounts(null);
-            accounts.Add("alice", "x");
+            accounts.Add("alice", "xxxxxxxxxxxx");
 
-            Assert.That(() => accounts.Add("alice", "y"),                    Throws.ArgumentException);
-            Assert.That(() => accounts.Add("Bad Name", "y"),                 Throws.ArgumentException);
-            Assert.That(() => accounts.Add("bob", "y", [ "Bad Group" ]),     Throws.ArgumentException);
-            Assert.That(() => accounts.SetPassword("nobody", "y"),           Throws.ArgumentException);
+            Assert.That(() => accounts.Add("alice", "yyyyyyyyyyyy"),                    Throws.ArgumentException);
+            Assert.That(() => accounts.Add("Bad Name", "yyyyyyyyyyyy"),                 Throws.ArgumentException);
+            Assert.That(() => accounts.Add("bob", "yyyyyyyyyyyy", [ "Bad Group" ]),     Throws.ArgumentException);
+            Assert.That(() => accounts.SetPassword("nobody", "yyyyyyyyyyyy"),           Throws.ArgumentException);
+
+        }
+
+        [Test]
+        public void APassword_HasTwelveCharactersAtLeast()
+        {
+
+            var accounts = new Accounts(null);
+
+            Assert.That(() => accounts.Add("alice", "eleven chars"[..11]),  Throws.ArgumentException.With.Message.StartsWith("A password has 12 characters at least; this one has 11."));
+            Assert.That(accounts.Find("alice"),                             Is.Null, "not added");
+
+            accounts.Add("alice", "twelve chars");
+            accounts.Add("nopass", null);
+
+            Assert.That(() => accounts.SetPassword("alice", "short"),       Throws.ArgumentException);
+            Assert.That(accounts.Authenticate("alice", "twelve chars"),     Is.Not.Null, "the old one is kept");
+
+            // Counted as people count: eleven emoji are eleven characters, though
+            // each is two in UTF-16.
+            Assert.That(() => accounts.SetPassword("alice", String.Concat(Enumerable.Repeat("\U0001F511", 11))), Throws.ArgumentException);
+
+            accounts.SetPassword("alice", String.Concat(Enumerable.Repeat("\U0001F511", 12)));
+            accounts.SetPassword("alice", null);
+
+            Assert.That(accounts.Find("alice")!.Password, Is.Null, "no password at all may still be given");
 
         }
 

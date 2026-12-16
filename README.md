@@ -25,7 +25,7 @@ repository as a submodule beside Hermod and Styx.
 |--------|------|
 | `Mimir/FileSystem/` | `VirtualPath` — the only way a path gets in, refusing `..`, device names, trailing dots, control characters; `VirtualFileSystem` and the per-login `FileSystemView` that decides who sees and may change what |
 | `Mimir/Storage/` | `IStorage` and its two implementations: `LocalStorage` (a directory on disk, jailed: no link below it is followed, writes are atomic) and `MemoryStorage` (for tests) |
-| `Mimir/Accounts/` | the logins in `users.json`, passwords as PBKDF2 PHC strings via Hermod's `SecurePassword` |
+| `Mimir/Accounts/` | the logins in `users.json`, passwords as PBKDF2 PHC strings via Hermod's `SecurePassword`; a new one has 12 characters at least (`Accounts.MinPasswordLength`), those it has already are kept |
 | `Mimir/Mounts/` | the mounts in `mounts.json`, with grants for a login, `@group` or `*`, read or read-write |
 | `Mimir/Locks/` | `LockTable`: WebDAV's write locks, in memory — the virtual file system checks them for every protocol. See below |
 | `Mimir/WebDAV/` | `IfHeader`, the If header of RFC 4918, parsed |

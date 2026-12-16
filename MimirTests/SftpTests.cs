@@ -60,8 +60,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             File.WriteAllText(Path.Combine(root, "photos", "notes.txt"),        "0123456789");
 
             accounts = new Accounts(null);
-            accounts.Add("alice", "a password", [ "family" ]);
-            accounts.Add("bob",   "a password");
+            accounts.Add("alice", "a long password", [ "family" ]);
+            accounts.Add("bob",   "a long password");
 
             var mounts = new MountTable(null);
             mounts.Add(VirtualPath.Parse("/photos"), Path.Combine(root, "photos"), null, [ new MountGrant("@family", Access.Write), new MountGrant("*", Access.Read) ]);
