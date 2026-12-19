@@ -105,6 +105,11 @@ wrong one-time passwords over SSH, and an address that has to wait gets no SSH
 connection until then. One address has at most 100 connections open at once
 (`MaxConnectionsPerAddress`, an IPv6 one again with its /64), so that it cannot
 hold all there are; over SSH, at most 3 that have not signed in yet.
+Only an upload, by somebody signed in, may take hours (`UploadTimeout`); a request
+header, the JSON of a sign-in and a body nobody reads get 30 seconds
+(`ReceiveTimeout`), so that a client sending a byte a minute holds no connection
+for longer. An address has at most 10 challenges for a sign-in with a key that
+it has not used yet.
 A request that changes something
 is refused when a browser says it comes from another site (`Sec-Fetch-Site`,
 `Origin`). Files are shown in the browser only where that runs nothing —

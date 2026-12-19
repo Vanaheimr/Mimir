@@ -394,6 +394,35 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         }
 
+        [Test]
+        public async Task OneAddress_HasTenUnusedChallengesAtMost_AndUsingOneGivesRoom()
+        {
+
+            var given = new List<String>();
+
+            for (var i = 0; i < MimirServer.MaxChallengesPerAddress; i++)
+                given.Add(await ChallengeAsync());
+
+            using (var refused = await http.PostAsJsonAsync("api/v1/session/challenge", new JsonObject()))
+            {
+                Assert.That(refused.StatusCode, Is.EqualTo(HttpStatusCode.TooManyRequests), "the eleventh");
+                Assert.That(refused.Headers.RetryAfter?.Delta, Is.EqualTo(MimirServer.ChallengeLifetime));
+                Assert.That(JsonNode.Parse(await refused.Content.ReadAsStringAsync())!["error"]!.GetValue<String>(), Is.EqualTo("TooManyChallenges"));
+            }
+
+            // A request for a session uses its challenge up, whatever comes of it.
+            using (var used = await http.PostAsJsonAsync("api/v1/session/key", new JsonObject {
+                                                             ["login"]      = "alice",
+                                                             ["challenge"]  = given[0],
+                                                             ["publicKey"]  = "not a key",
+                                                             ["signature"]  = "not a signature"
+                                                         }))
+                Assert.That(used.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest));
+
+            await ChallengeAsync();
+
+        }
+
     }
 
 }

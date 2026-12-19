@@ -79,9 +79,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private const Int32 MaxChallenges = 10_000;
 
         /// <summary>
-        /// The challenges given and not used yet, until when.
+        /// How many challenges one address may have that are not used yet - an
+        /// IPv6 address with its /64. Without it, one address asking for 10 000
+        /// within <see cref="ChallengeLifetime"/> took all there are, and nobody
+        /// signed in with a key until they had expired.
         /// </summary>
-        private readonly ConcurrentDictionary<String, DateTimeOffset> challenges = new (StringComparer.Ordinal);
+        public const Int32 MaxChallengesPerAddress = 10;
+
+        /// <summary>
+        /// The challenges given and not used yet: until when, and to whom.
+        /// </summary>
+        private readonly ConcurrentDictionary<String, (DateTimeOffset Until, String Address)> challenges = new (StringComparer.Ordinal);
 
         #endregion
 
@@ -138,20 +146,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (KeysForSignIn is null)
                 return Task.FromResult(Error(Request, HTTPStatusCode.NotFound, "NoKeys", "This server keeps no SSH keys: sign in with the password."));
 
-            var now = Now;
+            var now      = Now;
+            var counted  = LoginThrottle.KeyOf(address);
 
-            if (challenges.Count >= MaxChallenges)
-                foreach (var (old, until) in challenges)
-                    if (until <= now)
-                        challenges.TryRemove(old, out _);
+            lock (challenges)
+            {
 
-            if (challenges.Count >= MaxChallenges)
-                return Task.FromResult(Error(Request, HTTPStatusCode.ServiceUnavailable, "TooManyChallenges", "Too many sign-ins at once: try again in a minute."));
+                if (challenges.Count >= MaxChallenges)
+                    foreach (var (old, given) in challenges)
+                        if (given.Until <= now)
+                            challenges.TryRemove(old, out _);
+
+                if (challenges.Count >= MaxChallenges)
+                    return Task.FromResult(Error(Request, HTTPStatusCode.ServiceUnavailable, "TooManyChallenges", "Too many sign-ins at once: try again in a minute."));
+
+                if (challenges.Values.Count(given => given.Address == counted && given.Until > now) >= MaxChallengesPerAddress)
+                    return Task.FromResult(Error(Request,
+                                                 HTTPStatusCode.TooManyRequests,
+                                                 "TooManyChallenges",
+                                                 $"{MaxChallengesPerAddress} challenges from this address are not used yet: use one, or wait until they expire.",
+                                                 response => response.Set("Retry-After", ((Int64) ChallengeLifetime.TotalSeconds).ToString())));
+
+            }
 
             var challenge = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
             var expires   = now + ChallengeLifetime;
 
-            challenges[challenge] = expires;
+            challenges[challenge] = (expires, counted);
 
             return Task.FromResult(JSONResponse(Request,
                                                 HTTPStatusCode.OK,
@@ -192,7 +213,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                              "Sign in with {\"login\": \"...\", \"challenge\": \"...\", \"publicKey\": \"ssh-ed25519 AAAA...\", \"signature\": \"<base64>\"}.");
 
             // Used up, whatever comes of it.
-            if (!challenges.TryRemove(challenge, out var until) || until <= Now)
+            if (!challenges.TryRemove(challenge, out var given) || given.Until <= Now)
                 return Unauthorized(Request, "The challenge is unknown or expired: ask for another one.");
 
             Byte[] blob;

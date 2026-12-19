@@ -19,6 +19,7 @@
 
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 
 using org.GraphDefined.Vanaheimr.Hermod;
@@ -113,6 +114,59 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), "a third, once the first has ended");
 
             response.Dispose();
+
+        }
+
+        /// <summary>
+        /// A body that stops coming - a byte of it a minute is the same - holds
+        /// its connection no longer than the receive timeout, whether a handler
+        /// reads it before anybody signed in (a sign-in), or nobody does (a
+        /// status with a body): the server gives every body the hours of an
+        /// upload, and these are no uploads.
+        /// </summary>
+        [TestCase("POST /api/v1/session",  "HTTP/1.1 408")]
+        [TestCase("GET /api/v1/status",    "HTTP/1.1 200")]
+        [TestCase("PUT /dav/a.txt",        "HTTP/1.1 401")]
+        [CancelAfter(30000)]
+        public async Task ABodyThatStopsComing_HoldsItsConnectionNoLongerThanTheReceiveTimeout(String Request, String Answer, CancellationToken CancellationToken)
+        {
+
+            await using var strict = await MimirServer.Start(new MimirServerOptions {
+                                                                 FileSystem      = new VirtualFileSystem(new Accounts(null), new MountTable(null), _ => new MemoryStorage(), _ => new MemoryStorage()),
+                                                                 ListenAddress   = IPvXAddress.Localhost,
+                                                                 Port            = 0,
+                                                                 ReceiveTimeout  = TimeSpan.FromSeconds(1)
+                                                             });
+
+            using var tcp   = new TcpClient(AddressFamily.InterNetwork);
+            await tcp.ConnectAsync(System.Net.IPAddress.Loopback, strict.Port, CancellationToken);
+
+            var stream      = tcp.GetStream();
+            var watch       = System.Diagnostics.Stopwatch.StartNew();
+
+            await stream.WriteAsync(Encoding.ASCII.GetBytes($"{Request} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{{\"lo"), CancellationToken);
+
+            var answer      = new MemoryStream();
+            var buffer      = new Byte[4096];
+            Int32 read;
+
+            try
+            {
+                while ((read = await stream.ReadAsync(buffer, CancellationToken)) > 0)
+                    answer.Write(buffer, 0, read);
+            }
+            catch (IOException)
+            {
+                // Closed with a reset: the rest of the body was not read.
+            }
+
+            var text = Encoding.ASCII.GetString(answer.ToArray());
+
+            Assert.Multiple(() => {
+                Assert.That(text,           Does.StartWith(Answer), text);
+                Assert.That(text,           Does.Contain("Connection: close").IgnoreCase, text);
+                Assert.That(watch.Elapsed,  Is.LessThan(TimeSpan.FromSeconds(10)), "the connection was held");
+            });
 
         }
 

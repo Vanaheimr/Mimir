@@ -113,6 +113,15 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public TimeSpan                    UploadTimeout       { get; init; } = TimeSpan.FromHours(12);
 
         /// <summary>
+        /// How long a client may take for what is no upload: a request's
+        /// header, the wait for the next request on a kept-alive connection,
+        /// the JSON of a sign-in, and the rest of a body nobody reads - which
+        /// is thrown away within this time or ends the connection. Only an
+        /// upload, by somebody signed in, gets <see cref="UploadTimeout"/>.
+        /// </summary>
+        public TimeSpan                    ReceiveTimeout      { get; init; } = TimeSpan.FromSeconds(30);
+
+        /// <summary>
         /// How many connections one address may have open at once - an IPv6
         /// address counted by its /64, which its host picks any of at will -;
         /// null for no limit but Hermod's 8192 for all of them together. Without
@@ -330,6 +339,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                          ServerCertificateSelector:  certificate is not null
                                                                          ? (tcpServer, tcpClient) => certificate
                                                                          : null,
+                                         ReceiveTimeout:             Options.ReceiveTimeout,
                                          MaxHTTPBodySize:            Options.MaxUploadSize,
                                          BodyReadTimeout:            Options.UploadTimeout
                                      ).ConfigureAwait(false);
@@ -562,15 +572,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
-        #region (private static) ReadJSON(Request)
+        #region (private) ReadJSON(Request)
 
         /// <summary>
         /// The JSON object a request carries, or null for none or anything else.
         /// </summary>
-        private static async Task<JObject?> ReadJSON(HTTPRequest Request)
+        /// <remarks>
+        /// Within <see cref="MimirServerOptions.ReceiveTimeout"/>, not the
+        /// <see cref="MimirServerOptions.UploadTimeout"/> the server gives every
+        /// body: a sign-in is read before anybody is signed in, and a client
+        /// that sent it a byte a minute held its connection for hours. A body
+        /// that does not come in time is a 408, and the connection ends.
+        /// </remarks>
+        /// <exception cref="HTTPReadTimeoutException">The body did not come in time.</exception>
+        private async Task<JObject?> ReadJSON(HTTPRequest Request)
         {
 
-            await Request.TryReadHTTPBodyStreamAsync(Request.CancellationToken).ConfigureAwait(false);
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(Request.CancellationToken))
+            {
+
+                timeout.CancelAfter(Options.ReceiveTimeout);
+
+                await Request.TryReadHTTPBodyStreamAsync(timeout.Token).ConfigureAwait(false);
+
+                if (timeout.IsCancellationRequested && !Request.CancellationToken.IsCancellationRequested)
+                    throw new HTTPReadTimeoutException(Options.ReceiveTimeout);
+
+            }
 
             try
             {
