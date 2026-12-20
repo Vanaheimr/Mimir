@@ -743,22 +743,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 // A secret that was guessed wrong - not a key that was not
                 // taken, as a client tries every key it has, nor a
                 // keyboard-interactive that asked nothing, which OpenSSH tries
-                // by itself once its keys are not taken.
+                // by itself once its keys are not taken. Only this one is a
+                // warning that says "failed:", as a wrong password over HTTP
+                // is, so that fail2ban can tell it from the others.
                 case AuthMethodFailedEvent failed when Event.PeerEndpoint is String peer &&
                                                        (failed.Method is SshSessionBoundTotp.MethodName or "password" ||
                                                         failed.Method == UserAuthentication.KeyboardInteractiveMethod &&
                                                         Options.FileSystem.Accounts.Find(failed.Username.ToString()) is not null &&
                                                         Options.Totp?.Of(failed.Username.ToString()) is TOTPConfig { TLSChannelBinding: not true }):
                     throttle.Failed(AddressOf(peer));
-                    Options.Logger.Log(LogLevel.Info, $"Somebody{from} could not sign in over SSH as '{failed.Username}' with {failed.Method}.");
+                    Options.Logger.Log(LogLevel.Warning, $"Sign-in over SSH as '{MimirServer.Printable(failed.Username.ToString())}' from {AddressOf(peer)} failed: " +
+                                                         $"wrong {(failed.Method == "password" ? "password" : "one-time password")}.");
                     break;
 
                 case AuthMethodFailedEvent failed:
-                    Options.Logger.Log(LogLevel.Info, $"Somebody{from} could not sign in over SSH as '{failed.Username}' with {failed.Method}.");
+                    Options.Logger.Log(LogLevel.Info, $"Somebody{from} could not sign in over SSH as '{MimirServer.Printable(failed.Username.ToString())}' with {failed.Method}.");
                     break;
 
                 case AuthenticationFailedEvent gaveUp:
-                    Options.Logger.Log(LogLevel.Warning, $"Somebody{from} failed to sign in over SSH as '{gaveUp.Username}' {gaveUp.FailedAttempts} time(s), and was disconnected.");
+                    Options.Logger.Log(LogLevel.Warning, $"Somebody{from} failed to sign in over SSH as '{MimirServer.Printable(gaveUp.Username.ToString())}' {gaveUp.FailedAttempts} time(s), and was disconnected.");
                     break;
 
                 case LimitExceededEvent limit:

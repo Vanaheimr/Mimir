@@ -556,7 +556,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
-        #region (private static) RemoteAddress(Request) / Printable(Text)
+        #region (private static) RemoteAddress(Request) / (internal static) Printable(Text)
 
         private static String RemoteAddress(HTTPRequest Request)
 
@@ -566,7 +566,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// Something a client sent, fit for a log line: no line breaks or other
         /// control characters, and not longer than a login can be.
         /// </summary>
-        private static String Printable(String Text)
+        internal static String Printable(String Text)
         {
 
             var printable = new String([ .. Text.Where(c => !Char.IsControl(c)) ]);

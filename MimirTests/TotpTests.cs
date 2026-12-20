@@ -281,6 +281,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         {
 
             var config = a.Replicator.Totp.Generate("alice");
+            var log    = new RecordingLogger();
 
             await using var ssh = await MimirSshServer.Start(new MimirSshServerOptions {
                                                                  FileSystem  = a.FileSystem,
@@ -288,7 +289,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
                                                                  Totp        = a.Replicator.Totp,
                                                                  HostKey     = SshHostKey.GenerateEd25519(),
                                                                  Port        = 0,
-                                                                 Throttle    = a.Server.Throttle
+                                                                 Throttle    = a.Server.Throttle,
+                                                                 Logger      = log
                                                              });
 
             ValueTask<SSHClient> Connect(TOTPConfig Config)
@@ -315,6 +317,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
             Assert.That(a.Server.Throttle.IsBlocked("127.0.0.1", out _), Is.True, "the guess over SSH counted");
 
+            // A warning in the words of a wrong password over HTTP, for fail2ban.
+            Assert.That(log.At(LogLevel.Warning), Has.Some.EqualTo("Sign-in over SSH as 'alice' from 127.0.0.1 failed: wrong one-time password."));
+
             // Now even the right one-time password waits - over SSH, where the
             // connection is closed at once, and over HTTP.
             Assert.That(async () => await (await Connect(config)).DisposeAsync(), Throws.Exception, "the right one, over SSH, while the address waits");
@@ -329,13 +334,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             // alice has no one-time password secret: keyboard-interactive
             // fails without a question - as OpenSSH tries it by itself once
             // its keys are not taken. No guess, so no count.
+            var log = new RecordingLogger();
+
             await using var ssh = await MimirSshServer.Start(new MimirSshServerOptions {
                                                                  FileSystem  = a.FileSystem,
                                                                  Keys        = a.SshKeys,
                                                                  Totp        = a.Replicator.Totp,
                                                                  HostKey     = SshHostKey.GenerateEd25519(),
                                                                  Port        = 0,
-                                                                 Throttle    = a.Server.Throttle
+                                                                 Throttle    = a.Server.Throttle,
+                                                                 Logger      = log
                                                              });
 
             for (var i = 0; i < LoginThrottle.FreeAttempts + 1; i++)
@@ -349,6 +357,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
                             Throws.Exception);
 
             Assert.That(a.Server.Throttle.IsBlocked("127.0.0.1", out _), Is.False);
+
+            // Nor a line fail2ban would count.
+            Assert.That(log.At(LogLevel.Warning).Where(line => line.Contains(" failed: ")), Is.Empty);
 
         }
 

@@ -118,6 +118,45 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         /// <summary>
+        /// What fail2ban looks for: a wrong password is a warning that names the
+        /// address it came from, before "failed:", and ends the line - a sign-in
+        /// and HTTP Basic alike. The login the client sent comes before the
+        /// address, so that a filter anchored at the end of the line takes the
+        /// address the server wrote, not one written into a login.
+        /// </summary>
+        [Test]
+        public async Task AWrongPassword_IsAWarning_ThatNamesTheAddress_ForFail2ban()
+        {
+
+            var log = new RecordingLogger();
+
+            await using var logged = await MimirServer.Start(new MimirServerOptions {
+                                                                 FileSystem     = new VirtualFileSystem(new Accounts(null), new MountTable(null), _ => new MemoryStorage(), _ => new MemoryStorage()),
+                                                                 ListenAddress  = IPvXAddress.Localhost,
+                                                                 Port           = 0,
+                                                                 Logger         = log
+                                                             });
+
+            using var http   = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{logged.Port}/") };
+
+            using var signIn = await http.PostAsync("api/v1/session",
+                                                    new StringContent("""{ "login": "mallory", "password": "not-the-password" }""", Encoding.UTF8, "application/json"));
+
+            using var dav    = new HttpRequestMessage(HttpMethod.Get, "dav/");
+            dav.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes("mallory:not-the-password")));
+            using var basic  = await http.SendAsync(dav);
+
+            Assert.That(signIn.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+            Assert.That(basic. StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized));
+
+            Assert.That(log.At(LogLevel.Warning), Is.EqualTo(new[] {
+                                                      "Sign-in as 'mallory' from 127.0.0.1 failed: wrong login or password.",
+                                                      "HTTP Basic as 'mallory' from 127.0.0.1 failed: wrong login or password."
+                                                  }));
+
+        }
+
+        /// <summary>
         /// A body that stops coming - a byte of it a minute is the same - holds
         /// its connection no longer than the receive timeout, whether a handler
         /// reads it before anybody signed in (a sign-in), or nobody does (a
