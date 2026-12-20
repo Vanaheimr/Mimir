@@ -23,8 +23,8 @@ jobs:
   # debian:13 container.
   #
   # Mimir is a library within a solution of siblings: Mimir.slnx refers to
-  # ../Hermod and ../Styx, as they sit beside it in MimirCLI/libs. So both are
-  # cloned next to the checkout here - at their newest master, as the library
+  # ../Hermod and ../Styx, as they sit beside it in MimirCLI/libs, and Styx to
+  # ../MetrologicalCBOR.NET. So all three are cloned next to the checkout here - at their newest master, as the library
   # itself pins nothing; MimirCLI's CI is where pinned versions are tested.
   # ---------------------------------------------------------------------------
   build-and-test:
@@ -53,11 +53,11 @@ jobs:
         with:
           path: libs/Mimir
 
-      - name: Hermod and Styx beside it
+      - name: Hermod, Styx and MetrologicalCBOR.NET beside it
         shell: bash
         run: |
           set -eu
-          for library in Hermod Styx; do
+          for library in Hermod Styx MetrologicalCBOR.NET; do
               git clone --quiet --depth 1 "https://github.com/Vanaheimr/$library.git" "libs/$library"
               echo "$library: $(git -C libs/$library rev-parse --short=8 HEAD)"
           done
