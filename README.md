@@ -614,7 +614,7 @@ dotnet test "D:\path\to\MimirCLI\libs\Mimir\MimirTests\MimirTests.csproj"
 npm --prefix "D:\path\to\MimirCLI\libs\Mimir\Frontend" test
 ```
 
-The first build runs `npm install` and webpack, so Node.js 22 or newer has to
+The first build runs `npm install` and webpack, so Node.js 22.15 or newer has to
 be on the PATH. `-p:SkipFrontendBuild=true` skips both and embeds whatever
 `Frontend/dist` holds; `npm run watch` in `Frontend/` together with MimirCLI's
 `--frontend <dist>` serves the frontend from disk while it is worked on.
