@@ -5,7 +5,7 @@
   "private": true,
   "license": "AGPL-3.0-only",
   "engines": {
-    "node": ">=22.15"
+    "node": ">=22.18"
   },
   "scripts": {
     "build": "webpack --mode production",
@@ -22,8 +22,8 @@
     "terser-webpack-plugin": "^5.6.1",
     "ts-loader": "^10.0.0",
     "typescript": "^7.1.2",
-    "webpack": "^5.114.2",
-    "webpack-cli": "^7.3.1"
+    "webpack": "^5.114.4",
+    "webpack-cli": "^8.0.0"
   },
   "dependencies": {
     "@fortawesome/fontawesome-free": "^7.3.1"
