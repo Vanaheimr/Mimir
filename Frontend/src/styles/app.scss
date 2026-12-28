@@ -730,6 +730,7 @@ code {
 
 .dialog-buttons {
     display:         flex;
+    flex-wrap:       wrap;
     justify-content: flex-end;
     gap:             0.5rem;
 }
@@ -910,4 +911,223 @@ code {
     .unlock {
         max-width: 22rem;
     }
+}
+
+
+// A letter box: a large place to drop things onto.
+.drop-zone {
+    margin:         1rem 0;
+    padding:        2rem 1rem;
+    border:         2px dashed var(--border);
+    border-radius:  $radius;
+    text-align:     center;
+
+    > i {
+        font-size:  2.5rem;
+        color:      var(--accent);
+    }
+
+    p {
+        margin: 0.75rem 0 0;
+    }
+
+    &.dragging {
+        border-color:  var(--accent);
+        background:    color-mix(in srgb, var(--accent) 12%, transparent);
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Trash, versions, the login, and the administration
+// ---------------------------------------------------------------------------
+
+.page-head {
+    display:          flex;
+    flex-wrap:        wrap;
+    align-items:      center;
+    justify-content:  space-between;
+    gap:              0.5rem;
+    margin-bottom:    0.5rem;
+
+    h1, h2 {
+        margin: 0;
+    }
+}
+
+.trash h1, .account h1, .admin h1 {
+    font-size: 1.4rem;
+}
+
+.admin {
+    h2 {
+        font-size: 1.15rem;
+    }
+
+    .page-head {
+        margin-top: 2rem;
+    }
+
+    h1 + .page-head {
+        margin-top: 1rem;
+    }
+
+    // What is done here is what the page is for: always in sight.
+    .entries tbody tr .col-actions > * {
+        opacity: 1;
+    }
+
+    .icon-button:disabled {
+        opacity:  0.3;
+        cursor:   not-allowed;
+    }
+}
+
+.account .card {
+    margin-top: 1rem;
+
+    h2 {
+        margin:     0 0 0.5rem;
+        font-size:  1.15rem;
+    }
+}
+
+// A second line below a name.
+.from {
+    display:        block;
+    overflow-wrap:  anywhere;
+}
+
+.tag.bad, .tag.state-away {
+    border-color:  var(--error);
+    color:         var(--error);
+}
+
+.tag.state-good, .tag.state-away, .tag.state-new, .tag.state-behind {
+    margin-left: 0;
+}
+
+.versions {
+    margin:      0 0 1rem;
+    padding:     0;
+    max-height:  50vh;
+    overflow-y:  auto;
+    list-style:  none;
+
+    li {
+        display:        flex;
+        align-items:    center;
+        gap:            0.5rem;
+        padding:        0.5rem 0;
+        border-bottom:  1px solid var(--border);
+
+        &:last-child {
+            border-bottom: 0;
+        }
+    }
+
+    .version-what {
+        flex:            1;
+        min-width:       0;
+        overflow-wrap:   anywhere;
+
+        small {
+            display: block;
+        }
+    }
+}
+
+.dialog.wide {
+    width: min(36rem, calc(100vw - 2rem));
+}
+
+.dialog .error-box {
+    margin-bottom: 1rem;
+}
+
+.link-label {
+    display:        block;
+    margin-bottom:  0.3rem;
+    font-size:      0.9rem;
+    color:          var(--muted);
+}
+
+.check {
+    display:        flex;
+    align-items:    center;
+    gap:            0.5rem;
+    margin-bottom:  0.9rem;
+}
+
+.choices {
+    margin:   0 0 0.9rem;
+    padding:  0;
+    border:   0;
+
+    label {
+        display:        flex;
+        align-items:    baseline;
+        gap:            0.6rem;
+        padding:        0.6rem 0.75rem;
+        border:         1px solid var(--border);
+        cursor:         pointer;
+
+        &:first-of-type {
+            border-radius: 6px 6px 0 0;
+        }
+
+        &:last-of-type {
+            border-top:     0;
+            border-radius:  0 0 6px 6px;
+        }
+
+        &:has(:checked) {
+            background: color-mix(in srgb, var(--accent) 10%, transparent);
+        }
+    }
+
+    small {
+        display: block;
+    }
+}
+
+.grants {
+    margin:   0 0 1rem;
+    padding:  0;
+    border:   0;
+
+    legend {
+        margin-bottom:  0.3rem;
+        padding:        0;
+        font-size:      0.9rem;
+        color:          var(--muted);
+    }
+}
+
+.grant {
+    display:        flex;
+    gap:            0.5rem;
+    margin-bottom:  0.5rem;
+
+    input, select {
+        min-width:      0;
+        padding:        0.5rem 0.65rem;
+        border:         1px solid var(--border);
+        border-radius:  6px;
+        background:     var(--bg);
+        color:          var(--text);
+        font:           inherit;
+    }
+
+    input {
+        flex: 1;
+    }
+}
+
+.signin .passkey {
+    margin-top: 0.6rem;
+}
+
+.uploads-head .link-button + .link-button {
+    margin-left: 0.75rem;
 }

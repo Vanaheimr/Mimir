@@ -180,6 +180,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public Quotas         Quotas         { get; }
 
         /// <summary>
+        /// The trash and the old versions - off, until it is said how long
+        /// something is kept.
+        /// </summary>
+        public Versions       Versions       { get; }
+
+        /// <summary>
         /// One gate per path, for a look and a change with nobody in between.
         /// </summary>
         internal PathGates    Gates          { get; } = new ();
@@ -209,6 +215,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             this.Locks          = new LockTable(Clock);
             this.Journal        = new ChangeJournal(JournalCapacity, Clock);
             this.Quotas         = new Quotas(this, Clock);
+            this.Versions       = new Versions(this, Clock);
 
             homeStorage         = login => new LocalStorage(Path.Combine(HomesDirectory!, login), CreateRoot: true);
             mountStorage        = mount => new LocalStorage(ResolveDirectory(mount.Directory));
@@ -240,6 +247,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             this.Locks          = new LockTable(Clock);
             this.Journal        = new ChangeJournal(JournalCapacity, Clock);
             this.Quotas         = new Quotas(this, Clock);
+            this.Versions       = new Versions(this, Clock);
             this.homeStorage    = HomeStorage;
             this.mountStorage   = MountStorage;
 
@@ -312,6 +320,63 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+
+        #region (internal) Roots() / Owner(Storage, Inside, Below = false)
+
+        /// <summary>
+        /// Everywhere files are: the private directory of every
+        /// login, every mount.
+        /// </summary>
+        internal IEnumerable<ReplicaRoot> Roots()
+        {
+
+            foreach (var account in Accounts.All)
+                yield return new ReplicaRoot("home/" + account.Login, HomeOf(account.Login), account.Login);
+
+            foreach (var mount in Mounts.All)
+                yield return new ReplicaRoot("mount" + mount.Path, StorageOf(mount), null);
+
+        }
+
+        /// <summary>
+        /// The root a place on a storage belongs to, and where it is in there:
+        /// the one whose directory is the deepest - a private directory before
+        /// a mount of the directory of all of them.
+        /// </summary>
+        /// <param name="Storage">A storage.</param>
+        /// <param name="Inside">A place there.</param>
+        /// <param name="Below">Whether the place has to be below the root, and not the root itself: whose thing it is, rather than what it is.</param>
+        internal (ReplicaRoot Root, VirtualPath Path)? Owner(IStorage     Storage,
+                                                            VirtualPath  Inside,
+                                                            Boolean      Below   = false)
+        {
+
+            (ReplicaRoot Root, VirtualPath Path)? best = null;
+            var bestDepth = -1;
+
+            foreach (var root in Roots())
+            {
+
+                if (StorageKeys.Locate(Storage, Inside, root.Storage) is not VirtualPath path || (Below && path.IsRoot))
+                    continue;
+
+                var depth = root.Storage is LocalStorage local
+                                ? local.RootDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length
+                                : 0;
+
+                if (depth > bestDepth || (depth == bestDepth && root.Login is not null && best?.Root.Login is null))
+                {
+                    best      = (root, path);
+                    bestDepth = depth;
+                }
+
+            }
+
+            return best;
+
+        }
+
+        #endregion
 
         #region (internal) HomeOf(Login) / StorageOf(Mount)
 

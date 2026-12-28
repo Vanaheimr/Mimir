@@ -29,8 +29,28 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 {
 
     /// <summary>
+    /// What a link is for.
+    /// </summary>
+    public enum ShareKind
+    {
+
+        /// <summary>
+        /// To read: whoever has it sees the file, or what is in the directory.
+        /// </summary>
+        Read,
+
+        /// <summary>
+        /// A letter box: whoever has it puts files into the directory, and sees
+        /// nothing of what is in it - not even whether a name is taken.
+        /// </summary>
+        Drop
+
+    }
+
+
+    /// <summary>
     /// A link for somebody without a login: a file or a directory of a login,
-    /// to read, for anybody who has the link.
+    /// to read, for anybody who has the link - or a directory to put files into.
     /// </summary>
     /// <param name="Id">Its name, to list and remove it by - not the link, which cannot be had from it.</param>
     /// <param name="Login">The login whose file or directory it is, and as whom it is read.</param>
@@ -39,13 +59,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// <param name="Expires">When it stops working; null for never.</param>
     /// <param name="Password">The password it asks for, as PBKDF2 hash; null for none.</param>
     /// <param name="TokenHash">The SHA-256 of the token in the link, in hex: the link itself is kept nowhere.</param>
+    /// <param name="Kind">What it is for.</param>
+    /// <param name="Label">What a letter box says to its visitors, since it does not show the name of the directory; null for nothing.</param>
+    /// <param name="MaxBytes">How many bytes may arrive through a letter box, all in all; null for as many as there is room for.</param>
+    /// <param name="Received">How many bytes arrived through it, at this server.</param>
     public sealed record Share(String           Id,
                                String           Login,
                                VirtualPath      Path,
                                DateTimeOffset   Created,
                                DateTimeOffset?  Expires,
                                SecurePassword?  Password,
-                               String           TokenHash)
+                               String           TokenHash,
+                               ShareKind        Kind       = ShareKind.Read,
+                               String?          Label      = null,
+                               Int64?           MaxBytes   = null,
+                               Int64            Received   = 0)
     {
 
         /// <summary>
@@ -80,13 +108,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// shown once, when it is made. Its id is a part of that hash - enough to
     /// name it, and nothing to find the link with.
     /// </para>
+    /// <para>
+    /// Letter boxes are a list of their own in the file, and documents of
+    /// their own in the replication: a server from before there were any
+    /// would take one for a link to read, and show the directory.
+    /// </para>
     /// </remarks>
     public sealed class Shares
     {
 
         #region (private records) The file
 
-        private sealed record SharesFile(List<ShareRecord> Shares);
+        private sealed record SharesFile(List<ShareRecord>   Shares,
+                                         List<ShareRecord>?  Drops   = null);
 
         private sealed record ShareRecord(String           Id,
                                           String           Login,
@@ -94,7 +128,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                           DateTimeOffset   Created,
                                           DateTimeOffset?  Expires,
                                           String?          Password,
-                                          String           TokenHash);
+                                          String           TokenHash,
+                                          String?          Label      = null,
+                                          Int64?           MaxBytes   = null,
+                                          Int64?           Received   = null);
 
         #endregion
 
@@ -104,6 +141,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// The length of an id, in hex digits of the token's hash.
         /// </summary>
         public const Int32 IdLength = 12;
+
+        /// <summary>
+        /// The longest text a letter box shows its visitors.
+        /// </summary>
+        public const Int32 MaxLabelLength = 200;
 
         private readonly Lock                    padlock  = new();
         private readonly TimeProvider            clock;
@@ -164,7 +206,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                  ? JsonFile.Read<SharesFile>(this.FilePath)
                                  : null;
 
-            shares         = Sorted((file?.Shares ?? []).Select(record => {
+            shares         = Sorted((file?.Shares ?? []).Select(record => (Record: record, Kind: ShareKind.Read)).
+                             Concat((file?.Drops  ?? []).Select(record => (Record: record, Kind: ShareKind.Drop))).
+                             Select(entry => {
+
+                                 var (record, kind) = entry;
 
                                  if (!Accounts.IsName(record.Login, out var problem))
                                      throw new InvalidDataException($"'{FilePath}': {problem}");
@@ -180,7 +226,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                                       ?? throw new InvalidDataException($"'{FilePath}': the password of share {record.Id} is no PHC hash.")
                                                                 : null;
 
-                                 return new Share(record.TokenHash[..IdLength], record.Login, path, record.Created, record.Expires, password, record.TokenHash);
+                                 return new Share(record.TokenHash[..IdLength], record.Login, path, record.Created, record.Expires, password, record.TokenHash,
+                                                  kind, record.Label, record.MaxBytes, record.Received ?? 0);
 
                              }));
 
@@ -189,7 +236,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
-        #region Create(Login, Path, Expires = null, Password = null)
+        #region Create(Login, Path, Expires = null, Password = null, Kind = Read, Label = null, MaxBytes = null)
 
         /// <summary>
         /// A new share, and the token of its link - which is not kept, and
@@ -199,11 +246,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// <param name="Path">What it is, as that login sees it.</param>
         /// <param name="Expires">When it stops working; null for never.</param>
         /// <param name="Password">The password it is to ask for; null or empty for none.</param>
+        /// <param name="Kind">What it is for.</param>
+        /// <param name="Label">What a letter box says to its visitors.</param>
+        /// <param name="MaxBytes">How many bytes may arrive through a letter box, all in all.</param>
         public (Share Share, String Token) Create(String           Login,
                                                   VirtualPath      Path,
                                                   DateTimeOffset?  Expires   = null,
-                                                  String?          Password  = null)
+                                                  String?          Password  = null,
+                                                  ShareKind        Kind      = ShareKind.Read,
+                                                  String?          Label     = null,
+                                                  Int64?           MaxBytes  = null)
         {
+
+            if (Kind == ShareKind.Read && (Label is not null || MaxBytes is not null))
+                throw new ArgumentException("A text and a limit are for letter boxes.", nameof(Kind));
+
+            if (Label?.Length > MaxLabelLength)
+                throw new ArgumentException($"The text has {MaxLabelLength} characters at most.", nameof(Label));
+
+            if (MaxBytes is <= 0)
+                throw new ArgumentException("A letter box that takes nothing is none.", nameof(MaxBytes));
 
             if (!Accounts.IsName(Login, out var problem))
                 throw new ArgumentException(problem, nameof(Login));
@@ -222,7 +284,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                    now,
                                    Expires,
                                    String.IsNullOrEmpty(Password) ? null : SecurePassword.Create(Password),
-                                   hash);
+                                   hash,
+                                   Kind,
+                                   String.IsNullOrWhiteSpace(Label) ? null : Label.Trim(),
+                                   MaxBytes);
 
             lock (padlock)
             {
@@ -280,6 +345,24 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region (internal) Arrived(Id, Bytes)
+
+        /// <summary>
+        /// So many bytes arrived through a letter box. Each server counts its
+        /// own: the count is no change the others are told of.
+        /// </summary>
+        internal void Arrived(String  Id,
+                              Int64   Bytes)
+        {
+            lock (padlock)
+            {
+                if (Get(Id) is Share share)
+                    Replace([ .. shares.Where(other => other.Id != Id), share with { Received = share.Received + Bytes } ]);
+            }
+        }
+
+        #endregion
+
         #region Remove(Id) / RemoveAll(Login)
 
         /// <summary>
@@ -332,23 +415,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
-        #region (internal) DocumentOf(Id) / PutDocument(Id, Document)
+        #region (internal) DocumentOf(Id, Kind) / PutDocument(Id, Document, Kind)
 
         /// <summary>
         /// The link as the JSON the replication sends to the other servers - or
-        /// null where there is none.
+        /// null where there is none of that kind.
         /// </summary>
-        internal String? DocumentOf(String Id)
+        internal String? DocumentOf(String     Id,
+                                    ShareKind  Kind)
 
-            => Get(Id) is Share share
-                   ? System.Text.Json.JsonSerializer.Serialize(RecordOf(share), JsonFile.Compact)
+            => Get(Id) is Share share && share.Kind == Kind
+                   ? System.Text.Json.JsonSerializer.Serialize(RecordOf(share) with { Received = null }, JsonFile.Compact)
                    : null;
 
         /// <summary>
         /// The link as another server has it now - or, with null, taken back.
         /// </summary>
-        internal void PutDocument(String   Id,
-                                  String?  Document)
+        internal void PutDocument(String     Id,
+                                  String?    Document,
+                                  ShareKind  Kind)
         {
 
             Share? share = null;
@@ -371,13 +456,23 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                   record.Password is not null
                                       ? SecurePassword.TryParse(record.Password) ?? throw new InvalidDataException($"The password of the link {Id} is no PHC hash.")
                                       : null,
-                                  record.TokenHash);
+                                  record.TokenHash,
+                                  Kind,
+                                  record.Label is { Length: <= MaxLabelLength } ? record.Label : null,
+                                  record.MaxBytes);
 
             }
 
             lock (padlock)
             {
-                Replace([ .. shares.Where(other => other.Id != Id), .. share is not null ? [ share ] : Array.Empty<Share>() ]);
+
+                var known = Get(Id);
+
+                if (share is null && known?.Kind != Kind)
+                    return;
+
+                Replace([ .. shares.Where(other => other.Id != Id), .. share is not null ? [ share with { Received = known?.Received ?? 0 } ] : Array.Empty<Share>() ]);
+
             }
 
             Raise(Id);
@@ -392,7 +487,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                     Share.Created,
                     Share.Expires,
                     Share.Password?.ToString(),
-                    Share.TokenHash);
+                    Share.TokenHash,
+                    Share.Label,
+                    Share.MaxBytes,
+                    Share.Received > 0 ? Share.Received : null);
 
         private void Raise(String Id)
         {
@@ -431,7 +529,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             if (FilePath is not null)
                 JsonFile.Write(FilePath,
-                               new SharesFile([ .. sorted.Select(RecordOf) ]));
+                               new SharesFile([ .. sorted.Where(share => share.Kind == ShareKind.Read).Select(RecordOf) ],
+                                              sorted.Any(share => share.Kind == ShareKind.Drop)
+                                                  ? [ .. sorted.Where(share => share.Kind == ShareKind.Drop).Select(RecordOf) ]
+                                                  : null));
 
             shares = sorted;
 

@@ -165,12 +165,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             => sshKeys;
 
         private readonly TotpSecrets                    totp;
+        private readonly Passkeys                       passkeys;
 
         /// <summary>
         /// The one-time password secrets of the logins, which this replicates.
         /// </summary>
         public TotpSecrets Totp
             => totp;
+
+        /// <summary>
+        /// The passkeys of the logins, which it replicates.
+        /// </summary>
+        public Passkeys Passkeys
+            => passkeys;
         private readonly Shares                         shares;
         private readonly ILogger                        logger;
         private readonly TimeProvider                   clock;
@@ -189,6 +196,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private readonly Action<String>                 onAccount;
         private readonly Action<String>                 onSshKeys;
         private readonly Action<String>                 onTotp;
+        private readonly Action<String>                 onPasskeys;
         private readonly Action<String>                 onShare;
         private readonly Action                         onMounts;
         private readonly Action<String>                 onPeer;
@@ -256,18 +264,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                           Peers              Peers,
                           ILogger?           Logger  = null,
                           TimeProvider?      Clock   = null,
-                          TotpSecrets?       Totp    = null)
+                          TotpSecrets?       Totp      = null,
+                          Passkeys?          Passkeys  = null)
         {
 
             this.fileSystem  = FileSystem;
             this.sshKeys     = SshKeys;
-            this.totp        = Totp ?? new TotpSecrets(null);
+            this.totp        = Totp     ?? new TotpSecrets(null);
+            this.passkeys    = Passkeys ?? new Passkeys(null);
             this.shares      = Shares;
             this.Log         = Log;
             this.Peers       = Peers;
             this.logger      = Logger ?? NullLogger.Instance;
             this.clock       = Clock  ?? TimeProvider.System;
             this.incoming    = Path.Combine(Log.Directory ?? Path.Combine(Path.GetTempPath(), "mimir-replication-" + Log.NodeId), "incoming");
+
+            // What a crash left of the files that were just being fetched.
+            if (Directory.Exists(incoming))
+                foreach (var leftover in Directory.GetFiles(incoming, "*.part"))
+                    TryDelete(leftover);
 
             LoadCursors();
 
@@ -279,7 +294,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             onAccount   = login => Enqueue(DocumentPath("accounts", login));
             onSshKeys   = login => Enqueue(DocumentPath("ssh",      login));
             onTotp      = login => Enqueue(DocumentPath("totp",     login));
-            onShare     = id    => Enqueue(DocumentPath("shares",   id));
+            onPasskeys  = login => Enqueue(DocumentPath("passkeys", login));
+            onShare     = id    => {
+                              Enqueue(DocumentPath("shares", id));
+                              Enqueue(DocumentPath("drops",  id));
+                          };
 
             // A new mount may be one a peer has had all along: everything of
             // every peer is looked at again - what is known already is passed
@@ -299,6 +318,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             fileSystem.Mounts.Changed    += onMounts;
             sshKeys.Changed              += onSshKeys;
             totp.Changed                 += onTotp;
+            passkeys.Changed             += onPasskeys;
             shares.Changed               += onShare;
             Peers.Changed                += onPeer;
 
@@ -503,20 +523,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #region (private) Roots() / Resolve(Name) / Owner(Storage, Inside)
 
-        /// <summary>
-        /// Everything whose files replicate: the private directory of every
-        /// login, every mount.
-        /// </summary>
         private IEnumerable<ReplicaRoot> Roots()
-        {
 
-            foreach (var account in fileSystem.Accounts.All)
-                yield return new ReplicaRoot("home/" + account.Login, fileSystem.HomeOf(account.Login), account.Login);
-
-            foreach (var mount in fileSystem.Mounts.All)
-                yield return new ReplicaRoot("mount" + mount.Path, fileSystem.StorageOf(mount), null);
-
-        }
+            => fileSystem.Roots();
 
         /// <summary>
         /// The root of the given name on this server, or null where it has none:
@@ -543,38 +552,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         }
 
         /// <summary>
-        /// The root a place on a storage belongs to, and where it is in there:
-        /// the one whose directory is the deepest - a private directory before
-        /// a mount of the directory of all of them.
+        /// The root a place on a storage belongs to, and where it is in there.
         /// </summary>
         internal (ReplicaRoot Root, VirtualPath Path)? Owner(IStorage     Storage,
                                                             VirtualPath  Inside)
-        {
 
-            (ReplicaRoot Root, VirtualPath Path)? best = null;
-            var bestDepth = -1;
-
-            foreach (var root in Roots())
-            {
-
-                if (StorageKeys.Locate(Storage, Inside, root.Storage) is not VirtualPath path)
-                    continue;
-
-                var depth = root.Storage is LocalStorage local
-                                ? local.RootDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Length
-                                : 0;
-
-                if (depth > bestDepth || (depth == bestDepth && root.Login is not null && best?.Root.Login is null))
-                {
-                    best      = (root, path);
-                    bestDepth = depth;
-                }
-
-            }
-
-            return best;
-
-        }
+            => fileSystem.Owner(Storage, Inside);
 
         private Boolean Owns(ReplicaRoot  Root,
                              VirtualPath  Path)
@@ -688,10 +671,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 if (DocumentPath("accounts", account.Login) is VirtualPath a) paths.Add(a);
                 if (DocumentPath("ssh",      account.Login) is VirtualPath s) paths.Add(s);
                 if (DocumentPath("totp",     account.Login) is VirtualPath t) paths.Add(t);
+                if (DocumentPath("passkeys", account.Login) is VirtualPath p) paths.Add(p);
             }
 
             foreach (var share in shares.All)
-                if (DocumentPath("shares", share.Id) is VirtualPath l)
+                if (DocumentPath(share.Kind == ShareKind.Drop ? "drops" : "shares", share.Id) is VirtualPath l)
                     paths.Add(l);
 
             foreach (var known in Log.Below(ConfigRoot, VirtualPath.Root))
@@ -943,15 +927,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                          "accounts"  => fileSystem.Accounts.DocumentOf(name),
                          "ssh"       => sshKeys.DocumentOf(name),
                          "totp"      => totp.DocumentOf(name),
-                         "shares"    => shares.DocumentOf(name),
+                         "passkeys"  => passkeys.DocumentOf(name),
+                         "shares"    => shares.DocumentOf(name, ShareKind.Read),
+                         "drops"     => shares.DocumentOf(name, ShareKind.Drop),
                          _           => null
                      }
                    : null;
 
         private static Boolean IsDocument(VirtualPath Path)
 
-            => Path.Segments is [ "accounts" or "ssh" or "totp" or "shares", var name ] &&
-               (Path.Segments[0] == "shares"
+            => Path.Segments is [ "accounts" or "ssh" or "totp" or "passkeys" or "shares" or "drops", var name ] &&
+               (Path.Segments[0] is "shares" or "drops"
                     ? name.Length == Shares.IdLength && name.All(Char.IsAsciiHexDigitLower)
                     : Accounts.IsName(name, out _));
 
@@ -966,7 +952,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 case "accounts":  fileSystem.Accounts.PutDocument(name, Document); break;
                 case "ssh":       sshKeys.PutDocument(name, Document);             break;
                 case "totp":      totp.PutDocument(name, Document);                break;
-                case "shares":    shares.PutDocument(name, Document);              break;
+                case "passkeys":  passkeys.PutDocument(name, Document);            break;
+                case "shares":    shares.PutDocument(name, Document, ShareKind.Read); break;
+                case "drops":     shares.PutDocument(name, Document, ShareKind.Drop); break;
             }
 
         }
@@ -1226,7 +1214,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                     return false;
                 }
 
-                await storage.DeleteAsync(Path, Recursive: false, CancellationToken).ConfigureAwait(false);
+                await fileSystem.Versions.DeleteAsync(storage, Path, Recursive: false, stat, null, CancellationToken).ConfigureAwait(false);
 
                 if (!stat.IsDirectory && Root.Login is String owner)
                     fileSystem.Quotas.Adjust(owner, -stat.Length);
@@ -1258,7 +1246,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 else if (Root.Login is String owner)
                     fileSystem.Quotas.Adjust(owner, -stat.Length);
 
-                await storage.DeleteAsync(Path, Recursive: false, CancellationToken).ConfigureAwait(false);
+                await fileSystem.Versions.DeleteAsync(storage, Path, Recursive: false, stat, null, CancellationToken).ConfigureAwait(false);
                 fileSystem.Journal.Record(ChangeKind.Removed, null, storage, Path, Entry: stat);
 
                 stat = null;
@@ -1292,9 +1280,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 throw new ReplicationRetryException($"The content of {Root.Name}{Path} was not fetched.");
 
             StorageEntry written;
+            Kept?        kept = null;
 
-            await using (var stream = new FileStream(Content, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan))
-                written = await storage.WriteAsync(Path, stream, Overwrite: true, CancellationToken: CancellationToken).ConfigureAwait(false);
+            try
+            {
+                await using var stream = new FileStream(Content, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+                written = await storage.WriteAsync(Path,
+                                                   stream,
+                                                   Overwrite:          true,
+                                                   BeforeReplace:      current => {
+                                                                           kept = fileSystem.Versions.KeepReplaced(storage, Path, current, null, Remote.Sha256);
+                                                                           return ValueTask.CompletedTask;
+                                                                       },
+                                                   CancellationToken:  CancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                kept?.Undo();
+                throw;
+            }
 
             // The time of the change as it was made: the same ETag on every server.
             written = await storage.SetLastModifiedAsync(Path, new DateTimeOffset(Remote.Modified, TimeSpan.Zero), CancellationToken).ConfigureAwait(false);
@@ -1709,7 +1713,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                               CancellationToken  CancellationToken)
         {
 
-            Directory.CreateDirectory(incoming);
+            PrivateFiles.CreateDirectory(incoming);
 
             var file = Path.Combine(incoming, $"{Sha256[..16]}-{Guid.NewGuid():N}.part");
 
@@ -1942,6 +1946,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             fileSystem.Mounts.Changed    -= onMounts;
             sshKeys.Changed              -= onSshKeys;
             totp.Changed                 -= onTotp;
+            passkeys.Changed             -= onPasskeys;
             shares.Changed               -= onShare;
             Peers.Changed                -= onPeer;
 

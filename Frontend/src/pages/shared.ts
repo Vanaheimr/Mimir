@@ -5,10 +5,14 @@ import { formatAge, formatBytes } from '../format.ts';
 import { html, must, render, type HTMLFragment } from '../html.ts';
 import type { Page, PageContext } from '../router.ts';
 import { formatExpiry, pathFromSharedURL, sharedURL } from '../shares/logic.ts';
+import { enqueueForLetterBox } from '../uploads.ts';
+import { whatWasDropped } from '../uploads/found.ts';
+import { folderOf } from '../uploads/logic.ts';
 
 // The page of a link, for whoever has it - no login needed: the shared file
 // to download, or the shared folder to look through. A link with a password
-// asks for it first; the server then remembers it for this browser.
+// asks for it first; the server then remembers it for this browser. A letter
+// box takes files, and shows nothing.
 
 export const sharedPage: Page = {
 
@@ -48,6 +52,9 @@ async function show(context: PageContext): Promise<void> {
     if (info.locked)
         return askPassword(context, where.token);
 
+    if (info.kind === 'drop')
+        return showLetterBox(context, where.token, info);
+
     const entry = info.entry!;
 
     document.title = entry.name + document.title.slice(document.title.indexOf(' · '));
@@ -58,6 +65,64 @@ async function show(context: PageContext): Promise<void> {
 
 }
 
+
+function showLetterBox(context: PageContext, token: string, info: SharedInfo): void {
+
+    const label = info.label ?? 'Send files';
+
+    document.title = label + document.title.slice(document.title.indexOf(' · '));
+
+    render(context.root, html`
+        <section class="card shared letter-box">
+            <h1><i class="fa-solid fa-inbox" aria-hidden="true"></i> ${label}</h1>
+            <p>Files you put in here arrive at whoever gave you this link. Nobody else with the link sees them, and neither do you: what is in cannot be had back, or changed.</p>
+            <div class="drop-zone">
+                <i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i>
+                <p>Drop files or folders here</p>
+                <p>
+                    <button type="button" class="button primary" data-pick="files">Choose files</button>
+                    <button type="button" class="button" data-pick="folder">Choose a folder</button>
+                </p>
+                <input type="file" name="files" multiple hidden />
+                <input type="file" name="folder" webkitdirectory hidden />
+            </div>
+            ${expiryNote(info)}
+        </section>
+    `);
+
+    const zone = must<HTMLElement>(context.root, '.drop-zone');
+
+    for (const pick of [ 'files', 'folder' ]) {
+
+        const input   = must<HTMLInputElement>(zone, `input[name="${pick}"]`);
+        const button  = must<HTMLButtonElement>(zone, `[data-pick="${pick}"]`);
+
+        button.hidden = pick === 'folder' && !('webkitdirectory' in input);
+        button.addEventListener('click', () => input.click());
+
+        input.addEventListener('change', () => {
+            enqueueForLetterBox(token, { files: [...(input.files ?? [])].map(file => ({ file, folder: folderOf(file.webkitRelativePath) })) });
+            input.value = '';
+        });
+
+    }
+
+    for (const type of [ 'dragenter', 'dragover' ] as const)
+        zone.addEventListener(type, event => {
+            event.preventDefault();
+            zone.classList.add('dragging');
+        });
+
+    zone.addEventListener('dragleave', () => zone.classList.remove('dragging'));
+
+    zone.addEventListener('drop', async event => {
+        event.preventDefault();
+        zone.classList.remove('dragging');
+        if (event.dataTransfer)
+            enqueueForLetterBox(token, await whatWasDropped(event.dataTransfer));
+    });
+
+}
 
 function showFile(context: PageContext, token: string, entry: SharedEntry, info: SharedInfo): void {
 

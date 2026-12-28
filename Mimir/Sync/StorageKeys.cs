@@ -61,6 +61,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region IsSamePlace(Physical1, Physical2)
+
+        /// <summary>
+        /// Whether two paths on the disk are one, as the operating system has it:
+        /// "/a.txt" and "/A.txt" are on Windows and macOS.
+        /// </summary>
+        public static Boolean IsSamePlace(String  Physical1,
+                                          String  Physical2)
+
+            => Physical1.Equals(Physical2, pathComparison);
+
+        #endregion
+
         #region Locate(From, Inside, In)
 
         /// <summary>

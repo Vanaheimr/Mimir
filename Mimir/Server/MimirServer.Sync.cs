@@ -402,6 +402,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (FindUpload(Request, Who) is not Upload upload)
                 return NoSuchUpload(Request);
 
+            return await AppendTo(Request, upload, () => FinishUpload(Request, Who, upload)).ConfigureAwait(false);
+
+        }
+
+        /// <summary>
+        /// The piece, appended to the upload - and with the last one, what
+        /// makes it the file.
+        /// </summary>
+        private async Task<HTTPResponse> AppendTo(HTTPRequest               Request,
+                                                  Upload                    upload,
+                                                  Func<Task<HTTPResponse>>  Finish)
+        {
+
             if (!Int64.TryParse(Request.GetHeaderField("Upload-Offset")?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var offset))
                 return Error(Request, HTTPStatusCode.BadRequest, "BadRequest", "A piece of an upload says where it goes: Upload-Offset, as HEAD gives it.");
 
@@ -429,14 +442,14 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 if (offset != upload.Offset)
                     return Error(Request, HTTPStatusCode.Conflict, "OffsetMismatch",
-                                 $"{upload.Offset} bytes of '{upload.Path}' arrived so far, so the next piece begins there, not at {offset}.",
+                                 $"{upload.Offset} bytes of '{upload.Shown}' arrived so far, so the next piece begins there, not at {offset}.",
                                  response => UploadHeaders(response, upload));
 
                 var contentLength = (Int64?) Request.ContentLength;
 
                 if (upload.Length is Int64 length && offset + (contentLength ?? 0) > length)
                     return Error(Request, HTTPStatusCode.BadRequest, "BadRequest",
-                                 $"'{upload.Path}' was to have {length} bytes; this piece would make it {offset + contentLength}.",
+                                 $"'{upload.Shown}' was to have {length} bytes; this piece would make it {offset + contentLength}.",
                                  response => UploadHeaders(response, upload));
 
                 if (contentLength is Int64 coming)
@@ -447,7 +460,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                     }
                     catch (VirtualFileSystemException e)
                     {
-                        return FileSystemError(Request, e, response => UploadHeaders(response, upload));
+                        return UploadRefused(Request, upload, e);
                     }
                 }
 
@@ -473,7 +486,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                         if (upload.Length is Int64 limit && upload.Offset + read > limit)
                             throw new VirtualFileSystemException(VirtualFileSystemError.InvalidPath,
-                                                                 $"'{upload.Path}' was to have {limit} bytes; more arrived.");
+                                                                 $"'{upload.Shown}' was to have {limit} bytes; more arrived.");
 
                         if (upload.Offset + read > room)
                         {
@@ -501,12 +514,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                     if (e is VirtualFileSystemException refused)
                         return refused.Error == VirtualFileSystemError.InvalidPath
                                    ? Error(Request, HTTPStatusCode.BadRequest, "BadRequest", refused.Message, response => UploadHeaders(response, upload))
-                                   : FileSystemError(Request, refused, response => UploadHeaders(response, upload));
+                                   : UploadRefused(Request, upload, refused);
 
                     // Most likely nobody is there to read this any more; who
                     // is, learns where to go on.
                     return Error(Request, HTTPStatusCode.BadRequest, "Interrupted",
-                                 $"The piece broke off; {upload.Offset} bytes of '{upload.Path}' are there: go on from Upload-Offset.",
+                                 $"The piece broke off; {upload.Offset} bytes of '{upload.Shown}' are there: go on from Upload-Offset.",
                                  response => UploadHeaders(response, upload));
 
                 }
@@ -519,7 +532,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 if (complete != true)
                     return NoContent(Request, response => UploadHeaders(response, upload));
 
-                return await FinishUpload(Request, Who, upload).ConfigureAwait(false);
+                return await Finish().ConfigureAwait(false);
 
             }
             finally
@@ -638,6 +651,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                    Authenticated  Who)
 
             => Uploads.Find(Uri.UnescapeDataString(Segments(Request, "v1/uploads").FirstOrDefault() ?? "")) is Upload upload &&
+               upload.Drop is null &&
                upload.Login == Who.Account.Login
                    ? upload
                    : null;
@@ -648,6 +662,22 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                      HTTPStatusCode.NotFound,
                      "NotFound",
                      "There is no such upload of yours: it was finished, given up, or left alone for too long.");
+
+        #endregion
+
+        #region (private) UploadRefused(Request, Upload, Exception)
+
+        /// <summary>
+        /// A piece the file system refused - to a visitor of a letter box in
+        /// words that say nothing of what is behind it.
+        /// </summary>
+        private static HTTPResponse UploadRefused(HTTPRequest                 Request,
+                                                  Upload                      Upload,
+                                                  VirtualFileSystemException  Exception)
+
+            => Upload.Drop is null
+                   ? FileSystemError(Request, Exception, response => UploadHeaders(response, Upload))
+                   : DropError      (Request, Exception, response => UploadHeaders(response, Upload));
 
         #endregion
 

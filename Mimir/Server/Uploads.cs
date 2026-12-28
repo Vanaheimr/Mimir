@@ -56,6 +56,18 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public DateTimeOffset? Modified     { get; }
 
         /// <summary>
+        /// The letter box it comes through, by the id of its link; null for an
+        /// upload of a login.
+        /// </summary>
+        public String?        Drop          { get; init; }
+
+        /// <summary>
+        /// What it is called to whoever sends it: its path - or, through a
+        /// letter box, the name the visitor gave it, whatever it is here.
+        /// </summary>
+        public String         Shown         { get; init; }
+
+        /// <summary>
         /// One piece at a time.
         /// </summary>
         public SemaphoreSlim  Busy          { get; } = new (1, 1);
@@ -98,6 +110,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             this.Id            = Id;
             this.Login         = Login;
             this.Path          = Path;
+            this.Shown         = Path.ToString();
             this.Staged        = Staged;
             this.Length        = Length;
             this.Sha256        = Sha256;
@@ -217,12 +230,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                           String?        Sha256,
                           Precondition?  Precondition,
                           Boolean        Overwrite,
-                          DateTimeOffset? Modified = null)
+                          DateTimeOffset? Modified = null,
+                          String?        Drop      = null,
+                          String?        Shown     = null)
         {
 
             var upload = new Upload(Base64Url(RandomNumberGenerator.GetBytes(18)),
                                     Login, Path, Staged, Length, Sha256, Precondition, Overwrite, Modified,
-                                    idle, clock);
+                                    idle, clock) {
+                             Drop   = Drop,
+                             Shown  = Shown ?? Path.ToString()
+                         };
 
             uploads[upload.Id] = upload;
 
@@ -238,7 +256,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         public Int32 CountOf(String Login)
 
-            => uploads.Values.Count(upload => upload.Login == Login && !upload.Done);
+            => uploads.Values.Count(upload => upload.Login == Login && upload.Drop is null && !upload.Done);
+
+        /// <summary>
+        /// The uploads going on through the letter box of the given id.
+        /// </summary>
+        public IReadOnlyList<Upload> Through(String Drop)
+
+            => [ .. uploads.Values.Where(upload => upload.Drop == Drop && !upload.Done) ];
+
+        /// <summary>
+        /// Whether an upload that is to become this file is going on.
+        /// </summary>
+        public Boolean IsTaken(VirtualPath Path)
+
+            => uploads.Values.Any(upload => upload.Path == Path && !upload.Done);
 
         public async ValueTask Remove(Upload Upload)
         {

@@ -1,12 +1,12 @@
-import { api, ApiError, type Share } from '../api/client.ts';
+import { api, type Share } from '../api/client.ts';
 import { nameOf, parentOf } from '../api/paths.ts';
 import { browserURL } from '../browser/logic.ts';
 import { ask } from '../dialog.ts';
-import { formatAge } from '../format.ts';
+import { formatAge, formatBytes } from '../format.ts';
 import { html, must, render } from '../html.ts';
 import type { Page, PageContext } from '../router.ts';
-import { session, signInURL } from '../session.ts';
 import { formatExpiry } from '../shares/logic.ts';
+import { signedOut } from './signedOut.ts';
 
 // The links of the login signed in: what each shares, until when, and
 // taking one back. The links themselves are not here - the server keeps
@@ -79,6 +79,8 @@ async function load(context: PageContext): Promise<void> {
                         <tr data-id="${share.id}" class="${expiry === 'expired' ? 'expired' : ''}">
                             <td class="col-name">
                                 <a class="entry-name" href="${browserURL(parentOf(share.path))}" title="${share.path}">${nameOf(share.path) || share.path}</a>
+                                ${share.kind === 'drop' ? html`<span class="tag" title="A letter box: whoever has the link puts files in, and sees nothing">letter box</span>` : ''}
+                                ${share.kind === 'drop' ? html`<span class="muted small from">${share.label ? `“${share.label}” · ` : ''}${formatBytes(share.received ?? 0)} arrived${share.maxBytes != null ? ` of ${formatBytes(share.maxBytes)} at most` : ''}</span>` : ''}
                                 <span class="entry-meta muted">${share.path}</span>
                             </td>
                             <td class="col-modified" title="${new Date(share.created).toLocaleString()}">${formatAge(new Date(share.created))}</td>
@@ -124,17 +126,5 @@ async function load(context: PageContext): Promise<void> {
         await load(context);
 
     };
-
-}
-
-function signedOut(context: PageContext, error: unknown): boolean {
-
-    if (!(error instanceof ApiError && error.isUnauthorized))
-        return false;
-
-    session.ended();
-    context.navigate(signInURL(context.url.pathname), true);
-
-    return true;
 
 }

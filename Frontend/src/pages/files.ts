@@ -4,13 +4,16 @@ import { affects } from '../changes/logic.ts';
 import { changes } from '../changes/feed.ts';
 import { breadcrumbs, browserURL, checkName, iconFor, isFolder, pathFromBrowserURL, previewKind, sortEntries, stemLength,
          type SortDirection, type SortKey } from '../browser/logic.ts';
-import { ask, prompt } from '../dialog.ts';
+import { versionsDialog } from '../browser/versions.ts';
+import { ask, prompt, tell } from '../dialog.ts';
 import { formatAge, formatBytes } from '../format.ts';
 import { html, must, render, type HTMLFragment } from '../html.ts';
 import type { Cleanup, Page, PageContext } from '../router.ts';
 import { session, signInURL } from '../session.ts';
 import { shareDialog } from '../shares/dialog.ts';
-import { enqueueUploads, onUploaded } from '../uploads.ts';
+import { enqueueFound, enqueueUploads, onUploaded } from '../uploads.ts';
+import { whatWasDropped, type Found } from '../uploads/found.ts';
+import { folderOf } from '../uploads/logic.ts';
 
 // The file browser: one directory of the virtual file system per page URL,
 // /files/<path>. Folders are links, so that the browser's own back button,
@@ -74,9 +77,11 @@ class FolderView {
                 <nav class="crumbs" aria-label="Folder">${this.crumbs()}</nav>
                 <div class="toolbar">
                     <button type="button" class="button" data-action="upload" disabled><i class="fa-solid fa-upload" aria-hidden="true"></i> Upload</button>
+                    <button type="button" class="button" data-action="upload-folder" disabled><i class="fa-solid fa-folder-open" aria-hidden="true"></i> Upload folder</button>
                     <button type="button" class="button" data-action="mkdir"  disabled><i class="fa-solid fa-folder-plus" aria-hidden="true"></i> New folder</button>
                     <button type="button" class="icon-button" data-action="refresh" title="Refresh" aria-label="Refresh"><i class="fa-solid fa-rotate" aria-hidden="true"></i></button>
-                    <input type="file" multiple hidden />
+                    <input type="file" name="files" multiple hidden />
+                    <input type="file" name="folder" webkitdirectory hidden />
                 </div>
                 <div class="listing" aria-live="polite"><p class="muted loading">Loading …</p></div>
                 <div class="drop-hint" hidden><i class="fa-solid fa-cloud-arrow-up" aria-hidden="true"></i> Drop to upload into <strong>${nameOf(this.path) || 'this folder'}</strong></div>
@@ -137,7 +142,7 @@ class FolderView {
         const writable   = listing.entry.canWrite && listing.entry.type !== 'file';
         const entries    = sortEntries(listing.entries ?? [], this.sort.key, this.sort.direction);
 
-        for (const button of this.root.querySelectorAll<HTMLButtonElement>('[data-action="upload"], [data-action="mkdir"]')) {
+        for (const button of this.root.querySelectorAll<HTMLButtonElement>('[data-action="upload"], [data-action="upload-folder"], [data-action="mkdir"]')) {
             button.disabled  = !writable;
             button.title     = writable ? '' : 'This folder is read-only for you.';
         }
@@ -146,7 +151,7 @@ class FolderView {
             ? html`
                 <div class="empty">
                     <i class="fa-regular fa-folder-open" aria-hidden="true"></i>
-                    <p>${writable ? 'Nothing here yet. Drop files here, or use Upload.' : 'Nothing here.'}</p>
+                    <p>${writable ? 'Nothing here yet. Drop files or folders here, or use Upload.' : 'Nothing here.'}</p>
                 </div>`
             : html`
                 <table class="entries">
@@ -207,6 +212,8 @@ class FolderView {
                     ${!folder ? html`<a class="icon-button" href="${api.fileURL(entry.path, true)}" download title="Download" aria-label="Download ${entry.name}"><i class="fa-solid fa-download" aria-hidden="true"></i></a>` : ''}
                     ${entry.canWrite && entry.type !== 'virtual' ? html`
                         <button type="button" class="icon-button" data-action="share" data-name="${entry.name}" title="Share a link" aria-label="Share ${entry.name}"><i class="fa-solid fa-share-nodes" aria-hidden="true"></i></button>` : ''}
+                    ${!folder && session.current?.keepDays ? html`
+                        <button type="button" class="icon-button" data-action="versions" data-name="${entry.name}" title="Old versions" aria-label="Old versions of ${entry.name}"><i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i></button>` : ''}
                     ${entry.canRemove ? html`
                         <button type="button" class="icon-button" data-action="rename" data-name="${entry.name}" title="Rename" aria-label="Rename ${entry.name}"><i class="fa-solid fa-pen" aria-hidden="true"></i></button>
                         <button type="button" class="icon-button danger" data-action="delete" data-name="${entry.name}" title="Delete" aria-label="Delete ${entry.name}"><i class="fa-solid fa-trash-can" aria-hidden="true"></i></button>` : ''}
@@ -248,9 +255,22 @@ class FolderView {
     private wire(): void {
 
         const section  = must<HTMLElement>(this.root, '.browser');
-        const input    = must<HTMLInputElement>(this.root, 'input[type="file"]');
+        const input    = must<HTMLInputElement>(this.root, 'input[name="files"]');
+        const folder   = must<HTMLInputElement>(this.root, 'input[name="folder"]');
 
-        section.addEventListener('click', event => void this.onClick(event, input));
+        // A phone's browser may know no folders.
+        must<HTMLElement>(this.root, '[data-action="upload-folder"]').hidden = !('webkitdirectory' in folder);
+
+        section.addEventListener('click', event => void this.onClick(event, input, folder));
+
+        folder.addEventListener('change', () => {
+            void this.uploadFound({
+                files:       [...(folder.files ?? [])].map(file => ({ file, folder: folderOf(file.webkitRelativePath) })),
+                folders:     [],
+                unreadable:  []
+            });
+            folder.value = '';
+        });
 
         input.addEventListener('change', () => {
             if (input.files && input.files.length > 0)
@@ -279,7 +299,22 @@ class FolderView {
 
     }
 
-    private async onClick(event: MouseEvent, input: HTMLInputElement): Promise<void> {
+    /** Folders with what is in them, and files. */
+    private async uploadFound(found: Found): Promise<void> {
+
+        try
+        {
+            await enqueueFound(this.path, found);
+        }
+        catch (error)
+        {
+            if (!this.handleUnauthorized(error))
+                await tell('That did not work', error);
+        }
+
+    }
+
+    private async onClick(event: MouseEvent, input: HTMLInputElement, folder: HTMLInputElement): Promise<void> {
 
         const target  = event.target as Element;
         const sort    = target.closest<HTMLButtonElement>('button[data-sort]');
@@ -303,12 +338,14 @@ class FolderView {
         {
 
             case 'upload':   input.click();            break;
+            case 'upload-folder': folder.click();      break;
             case 'refresh':  await this.load();        break;
             case 'mkdir':    await this.createFolder(); break;
 
             case 'rename':   if (entry) await this.rename(entry); break;
             case 'share':    if (entry) await this.share(entry);  break;
             case 'delete':   if (entry) await this.remove(entry); break;
+            case 'versions': if (entry) await this.versions(entry); break;
 
             case 'copy-dav': await copyText(must<HTMLElement>(this.root, '.dav-hint code'), action); break;
 
@@ -365,19 +402,7 @@ class FolderView {
             hint.hidden = true;
             section.classList.remove('dragging');
 
-            // Folders dropped come as files of size 0 that cannot be read;
-            // they are refused rather than uploaded as empty files.
-            const items   = [...(event.dataTransfer?.items ?? [])];
-            const folders = items.filter(item => item.webkitGetAsEntry?.()?.isDirectory).length;
-            const files   = [...(event.dataTransfer?.files ?? [])].filter((_, index) => !items[index]?.webkitGetAsEntry?.()?.isDirectory);
-
-            if (folders > 0)
-                void ask('Folders are not uploaded yet',
-                         `${folders} folder${folders === 1 ? '' : 's'} left out: dropping a folder with everything in it comes later. Files are uploaded.`,
-                         [ { value: 'ok', label: 'OK', primary: true } ]);
-
-            if (files.length > 0)
-                enqueueUploads(this.path, files);
+            void whatWasDropped(event.dataTransfer!).then(found => this.uploadFound(found));
 
         });
 
@@ -427,13 +452,32 @@ class FolderView {
 
     }
 
+    private async versions(entry: Entry): Promise<void> {
+
+        try
+        {
+            if (await versionsDialog(entry))
+                await this.load();
+        }
+        catch (error)
+        {
+            if (!this.handleUnauthorized(error))
+                await tell('That did not work', error);
+        }
+
+    }
+
     private async remove(entry: Entry): Promise<void> {
 
         const folder  = isFolder(entry);
+        const days    = session.current?.keepDays ?? 0;
+        const after   = days > 0
+                            ? `It can be had back from the trash for ${days} day${days === 1 ? '' : 's'}.`
+                            : 'There is no trash to get it back from.';
         const answer  = await ask(`Delete ${folder ? 'folder' : 'file'}?`,
                                   folder
-                                      ? html`<strong>${entry.name}</strong> and everything in it will be gone. There is no trash to get it back from.`
-                                      : html`<strong>${entry.name}</strong> will be gone. There is no trash to get it back from.`,
+                                      ? html`<strong>${entry.name}</strong> and everything in it will be gone. ${after}`
+                                      : html`<strong>${entry.name}</strong> will be gone. ${after}`,
                                   [ { value: 'delete', label: 'Delete', primary: true, danger: true } ]);
 
         if (answer === 'delete')

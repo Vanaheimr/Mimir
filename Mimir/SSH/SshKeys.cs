@@ -215,7 +215,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (write.Count > 0)
             {
 
-                System.IO.Directory.CreateDirectory(Directory);
+                PrivateFiles.CreateDirectory(Directory);
 
                 lock (padlock)
                     File.AppendAllLines(FileOf(Login)!, write);
@@ -407,7 +407,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 else
                 {
 
-                    System.IO.Directory.CreateDirectory(Directory!);
+                    PrivateFiles.CreateDirectory(Directory!);
 
                     var temporary = file + ".tmp";
                     File.WriteAllText(temporary, Document);

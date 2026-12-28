@@ -156,7 +156,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             }
 
             this.Directory = Path.GetFullPath(Directory);
-            System.IO.Directory.CreateDirectory(this.Directory);
+
+            // The journal holds the logins and their one-time password secrets.
+            PrivateFiles.CreateDirectory(this.Directory);
+            PrivateFiles.Restrict(this.Directory, out _);
 
             var nodeFile = Path.Combine(this.Directory, "node.json");
             var journal  = Path.Combine(this.Directory, "journal.jsonl");
@@ -174,7 +177,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 this.NodeId   = NodeId ?? NewId();
                 this.Founded  = DateTimeOffset.UtcNow;
                 JsonFile.Write(nodeFile, new NodeFile(this.NodeId, this.Founded));
-                File.WriteAllBytes(journal, []);
+                PrivateFiles.Write(journal, []);
             }
 
             if (File.Exists(journal))
@@ -195,7 +198,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (lines > 2 * index.Count + 1000)
                 Rewrite();
 
-            file = new FileStream(journal, FileMode.Append, FileAccess.Write, FileShare.Read);
+            file = PrivateFiles.Create(journal, FileMode.Append, FileShare.Read);
 
         }
 
@@ -310,7 +313,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 {
                     file.Dispose();
                     Rewrite();
-                    file = new FileStream(System.IO.Path.Combine(Directory!, "journal.jsonl"), FileMode.Append, FileAccess.Write, FileShare.Read);
+                    file = PrivateFiles.Create(System.IO.Path.Combine(Directory!, "journal.jsonl"), FileMode.Append, FileShare.Read);
                 }
 
                 woken  = next;
@@ -427,7 +430,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var journal    = Path.Combine(Directory!, "journal.jsonl");
             var temporary  = journal + ".tmp";
 
-            using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            // One a crash left may still be readable by others: made anew.
+            File.Delete(temporary);
+
+            using (var stream = PrivateFiles.Create(temporary, FileMode.CreateNew))
             {
 
                 foreach (var key in bySequence.Values)

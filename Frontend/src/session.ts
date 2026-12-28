@@ -55,6 +55,11 @@ export const session = {
         return info;
     },
 
+    /** Signed in some other way: with a passkey. */
+    began(info: SessionInfo): void {
+        publish(info);
+    },
+
     async signOut(): Promise<void> {
         try {
             await api.signOut();

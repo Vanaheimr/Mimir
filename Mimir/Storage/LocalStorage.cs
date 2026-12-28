@@ -15,6 +15,13 @@
  * limitations under the License.
  */
 
+#region Usings
+
+using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+
+#endregion
+
 namespace org.GraphDefined.Vanaheimr.Mimir
 {
 
@@ -46,7 +53,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// path could name them.
     /// </para>
     /// </remarks>
-    public sealed class LocalStorage : IStorage
+    public sealed partial class LocalStorage : IStorage
     {
 
         #region Data
@@ -136,6 +143,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    foreach (var info in new DirectoryInfo(physical).EnumerateFileSystemInfos("*", listing))
                    {
 
+                       RemoveLeftover(info);
+
                        if (info.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
                            !VirtualPath.IsValidName(info.Name, out _))
                            continue;
@@ -212,7 +221,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 if (!Overwrite && System.IO.File.Exists(target))
                     throw AlreadyExists(File);
 
-                temporary = Path.Join(parent, $"{VirtualPath.ReservedPrefix}{Guid.NewGuid():N}.part");
+                temporary = Path.Join(parent, NewPartName());
 
                 await using (var stream = new FileStream(temporary,
                                                          FileMode.CreateNew,
@@ -322,7 +331,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 if (Directory.Exists(physical))
                 {
 
-                    if (!Recursive && Directory.EnumerateFileSystemEntries(physical).Any())
+                    // What a crash left of an upload is nothing anybody could
+                    // see, and no reason to keep the directory.
+                    if (!Recursive && new DirectoryInfo(physical).EnumerateFileSystemInfos().Any(info => !RemoveLeftover(info)))
                         throw Error(VirtualFileSystemError.NotEmpty, "'{0}' is not empty.", Path);
 
                     // Does not follow links inside it: a link is removed, not
@@ -382,8 +393,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    if (From == To)
                        return Stat(To, target)!;
 
-                   var targetIsDirectory  = Directory.Exists(target);
-                   var targetIsFile       = File.Exists(target);
+                   // Another case of the same name, on a disk that does not
+                   // tell them apart: what is there is what moves.
+                   var isItself           = StorageKeys.IsSamePlace(source, target);
+                   var targetIsDirectory  = !isItself && Directory.Exists(target);
+                   var targetIsFile       = !isItself && File.Exists(target);
 
                    if (targetIsDirectory || (targetIsFile && (isDirectory || !Overwrite)))
                        throw AlreadyExists(To);
@@ -457,7 +471,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 // Next to the file, as WriteAsync writes it: the commit is a
                 // rename on the same disk.
-                temporary = Path.Join(parent, $"{VirtualPath.ReservedPrefix}{Guid.NewGuid():N}.part");
+                temporary = Path.Join(parent, NewPartName());
 
                 var content = new FileStream(temporary,
                                              FileMode.CreateNew,
@@ -601,6 +615,74 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
+        #region (private static) RemoveLeftover(Info)
+
+        /// <summary>
+        /// The name a file is written under first.
+        /// </summary>
+        [GeneratedRegex(@"^\.mimir-[0-9a-f]{32}\.part$")]
+        private static partial Regex PartName();
+
+        /// <summary>
+        /// How the names of this process begin: 32 bits made up at its start.
+        /// </summary>
+        private static readonly String ownParts = $"{VirtualPath.ReservedPrefix}{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(4))}";
+
+        private static String NewPartName()
+
+            => $"{ownParts}{Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(12))}.part";
+
+        /// <summary>
+        /// Remove what a server that was killed in the middle of an upload left:
+        /// a file of Mimir's own, but not of this process, and open in no other
+        /// one. Whether it was one, and is gone.
+        /// </summary>
+        /// <remarks>
+        /// By the name, and not by the time this process began: systemd starts a
+        /// server that was killed again within the second. One written just now
+        /// is left alone, as another Mimir may be about to rename it.
+        /// </remarks>
+        private static Boolean RemoveLeftover(FileSystemInfo Info)
+        {
+
+            if (Info is not FileInfo file ||
+                !PartName().IsMatch(file.Name) ||
+                file.Name.StartsWith(ownParts, StringComparison.Ordinal) ||
+                (DateTime.UtcNow - file.LastWriteTimeUtc).Duration() < TimeSpan.FromSeconds(3))
+                return false;
+
+            try
+            {
+
+                // Another Mimir writing to the same directory has it open, for
+                // itself alone.
+                using (file.Open(FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { }
+
+                file.Delete();
+
+                return true;
+
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                return false;
+            }
+
+        }
+
+        #endregion
+
+        #region (internal) PhysicalOf(Path)
+
+        /// <summary>
+        /// Where on the disk the path is; NotFound where a link is on the way.
+        /// </summary>
+        internal String PhysicalOf(VirtualPath Path)
+
+            => Physical(Path);
+
+        #endregion
+
         #region (private) Physical(Path)
 
         /// <summary>
@@ -616,7 +698,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 if (!CreateRoot)
                     throw Error(VirtualFileSystemError.Unavailable, "The directory '{0}' is not there - a disk not mounted?", RootDirectory);
 
-                Directory.CreateDirectory(RootDirectory);
+                // The private directory of a login: nobody else's on this machine either.
+                PrivateFiles.CreateDirectory(RootDirectory);
 
             }
 

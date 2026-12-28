@@ -402,6 +402,48 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
+        public async Task WhatACrashLeftOfAnUpload_IsRemoved_AndKeepsNoFolder()
+        {
+
+            await Storage.CreateDirectoryAsync(P("/folder"));
+            await Storage.CreateDirectoryAsync(P("/other"));
+
+            String Leftover(String Folder, DateTime Written)
+            {
+                var file = Path.Combine(root, Folder, $"{VirtualPath.ReservedPrefix}{Guid.NewGuid():N}.part");
+                File.WriteAllText(file, "half of it");
+                File.SetLastWriteTimeUtc(file, Written);
+                return file;
+            }
+
+            // Of a server killed a moment ago, of one long gone - and one being written right now.
+            var old      = Leftover("folder", DateTime.UtcNow.AddSeconds(-4));
+            var listed   = Leftover("other",  DateTime.UtcNow.AddDays(-1));
+            var current  = Leftover("other",  DateTime.UtcNow);
+
+            await Storage.DeleteAsync(P("/folder"), Recursive: false);
+
+            Assert.That(File.Exists(old), Is.False);
+
+            Assert.That(await Storage.ListAsync(P("/other")), Is.Empty);
+            Assert.That(File.Exists(listed),   Is.False);
+            Assert.That(File.Exists(current),  Is.True, "somebody writes it");
+
+            ThrowsVfs(VirtualFileSystemError.NotEmpty, async () => await Storage.DeleteAsync(P("/other"), Recursive: false));
+
+            // An upload of this server that nothing arrived for since is none.
+            await Storage.CreateDirectoryAsync(P("/mine"));
+            await using var staged = await Storage.StageAsync(P("/mine/file.txt"), KeepContent: false);
+
+            var mine     = Directory.GetFiles(Path.Combine(root, "mine")).Single();
+            File.SetLastWriteTimeUtc(mine, DateTime.UtcNow.AddHours(-1));
+
+            Assert.That(await Storage.ListAsync(P("/mine")), Is.Empty);
+            Assert.That(File.Exists(mine), Is.True);
+
+        }
+
+        [Test]
         public async Task Links_AreNeitherListedNorFollowed()
         {
 

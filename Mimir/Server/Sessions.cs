@@ -61,6 +61,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         public DateTimeOffset  LastSeen         { get; internal set; }
 
         /// <summary>
+        /// When whoever sits there last showed that it is the login: at the
+        /// sign-in, or when the password was asked for once more.
+        /// </summary>
+        public DateTimeOffset  Confirmed        { get; internal set; }
+
+        /// <summary>
         /// The password hash of the login at the sign-in: a new password ends
         /// every session that began with the old one.
         /// </summary>
@@ -73,6 +79,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public Byte[]?         KeyBlob          { get; }
 
+        /// <summary>
+        /// The id of the passkey the session was signed in with; null for any
+        /// other sign-in. The session ends with the passkey.
+        /// </summary>
+        public String?         Passkey          { get; }
+
         #endregion
 
         #region Constructor(s)
@@ -82,7 +94,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                          String          RemoteAddress,
                          DateTimeOffset  Created,
                          String          PasswordStamp,
-                         Byte[]?         KeyBlob  = null)
+                         Byte[]?         KeyBlob  = null,
+                         String?         Passkey  = null)
         {
 
             this.Token          = Token;
@@ -90,8 +103,10 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             this.RemoteAddress  = RemoteAddress;
             this.Created        = Created;
             this.LastSeen       = Created;
+            this.Confirmed      = Created;
             this.PasswordStamp  = PasswordStamp;
             this.KeyBlob        = KeyBlob;
+            this.Passkey        = Passkey;
 
         }
 
@@ -159,15 +174,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
-        #region Create(Account, RemoteAddress, KeyBlob = null)
+        #region Create(Account, RemoteAddress, KeyBlob = null, Passkey = null)
 
         /// <summary>
         /// A new session for the given login - signed in with the given SSH
-        /// key, where there is one.
+        /// key or passkey, where there is one.
         /// </summary>
         public Session Create(Account  Account,
                               String   RemoteAddress,
-                              Byte[]?  KeyBlob = null)
+                              Byte[]?  KeyBlob = null,
+                              String?  Passkey = null)
         {
 
             Purge();
@@ -177,7 +193,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                       RemoteAddress,
                                       clock.GetUtcNow(),
                                       StampOf(Account),
-                                      KeyBlob);
+                                      KeyBlob,
+                                      Passkey);
 
             sessions[session.Token] = session;
 
@@ -253,6 +270,29 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var removed = 0;
 
             foreach (var session in sessions.Values.Where(session => session.Login == Login))
+                if (sessions.TryRemove(session.Token, out _))
+                    removed++;
+
+            return removed;
+
+        }
+
+        #endregion
+
+
+        #region RemoveWithoutPasskey(Login, Passkeys)
+
+        /// <summary>
+        /// The sessions of the login ended that were signed in with a passkey
+        /// it does not have any more.
+        /// </summary>
+        public Int32 RemoveWithoutPasskey(String                       Login,
+                                          IReadOnlyCollection<String>  Passkeys)
+        {
+
+            var removed = 0;
+
+            foreach (var session in sessions.Values.Where(session => session.Login == Login && session.Passkey is String id && !Passkeys.Contains(id)))
                 if (sessions.TryRemove(session.Token, out _))
                     removed++;
 

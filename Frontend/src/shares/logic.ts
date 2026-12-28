@@ -64,6 +64,14 @@ export const lifetimes: { value: Lifetime; label: string }[] = [
     { value: '',   label: 'Until taken back' }
 ];
 
+/** How much a letter box takes, as the dialog offers it, in bytes; "" for as much as there is room for. */
+export const letterBoxSizes: { value: string; label: string }[] = [
+    { value: String(10  * 1024 ** 3), label: '10 GiB' },
+    { value: String(1   * 1024 ** 3), label: '1 GiB' },
+    { value: String(100 * 1024 ** 3), label: '100 GiB' },
+    { value: '',                      label: 'As much as there is room for' }
+];
+
 /** When a link made now ends: an ISO date, or null for never. */
 export function expiryOf(lifetime: Lifetime, now: Date = new Date()): string | null {
     return lifetime === ''

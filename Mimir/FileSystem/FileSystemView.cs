@@ -43,7 +43,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// it <see cref="VirtualFileSystemError.Locked"/>.
     /// </para>
     /// </remarks>
-    public sealed class FileSystemView
+    public sealed partial class FileSystemView
     {
 
         #region (private records) Targets
@@ -267,6 +267,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             StorageEntry?  replaced  = null;
             IDisposable?   gate      = null;
+            Kept?          kept      = null;
             StorageEntry   written;
 
             try
@@ -292,9 +293,15 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                                 throw new VirtualFileSystemException(VirtualFileSystemError.DigestMismatch,
                                                                                                      $"What arrived for '{File}' has the SHA-256 {content.Sha256}, not {expected} as was said; it was not written.");
 
+                                                            if (Conditions.Overwrite)
+                                                                kept = fileSystem.Versions.KeepReplaced(stored.Storage, stored.Inside, current, Account.Login, content.Sha256);
+
                                                         },
                                                         CancellationToken
                                                     )).ConfigureAwait(false);
+
+                // Replaced: from now on it is an old version, whatever comes.
+                kept = null;
 
                 // Still behind the gate: nobody sees the file with another time.
                 if (Conditions.LastModified is DateTimeOffset lastModified)
@@ -303,6 +310,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             }
             finally
             {
+                kept?.Undo();
                 gate?.Dispose();
                 await content.DisposeAsync().ConfigureAwait(false);
             }
@@ -383,7 +391,25 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             await RequireRoom(stored, File, Staged.Content.Length - replaced, CancellationToken).ConfigureAwait(false);
 
-            var entry = await Shown(stored, () => Staged.CommitAsync(Overwrite, CancellationToken)).ConfigureAwait(false);
+            StorageEntry  entry;
+            Kept?         kept = null;
+
+            try
+            {
+                entry = await Shown(stored, () => {
+
+                            if (Overwrite)
+                                kept = fileSystem.Versions.KeepReplaced(stored.Storage, stored.Inside, current, Account.Login, Sha256);
+
+                            return Staged.CommitAsync(Overwrite, CancellationToken);
+
+                        }).ConfigureAwait(false);
+            }
+            catch
+            {
+                kept?.Undo();
+                throw;
+            }
 
             if (LastModified is DateTimeOffset lastModified)
                 entry = await Shown(stored, () => stored.Storage.SetLastModifiedAsync(stored.Inside, lastModified, CancellationToken)).ConfigureAwait(false);
@@ -483,7 +509,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 if (Precondition is not null)
                     Check(Precondition, stored, Path, current);
 
-                await Shown(stored, async () => { await stored.Storage.DeleteAsync(stored.Inside, Recursive, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+                await Shown(stored, async () => { await fileSystem.Versions.DeleteAsync(stored.Storage, stored.Inside, Recursive, current, Account.Login, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
 
             }
 
@@ -573,6 +599,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var before   = await source.     Storage.StatAsync(source.     Inside, CancellationToken).ConfigureAwait(false);
             var replaced = await destination.Storage.StatAsync(destination.Inside, CancellationToken).ConfigureAwait(false);
 
+            // Another case of the same name, on a disk that does not tell them
+            // apart: what is there is what moves, and nothing is replaced.
+            if (source.Storage is LocalStorage && StorageKeys.IsSamePlace(Key(source), Key(destination)))
+                replaced = null;
+
             if (Precondition is not null)
                 Check(Precondition, source, From, before);
 
@@ -585,14 +616,32 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 if (replaced is { IsDirectory: true } ||
                     before?.IsDirectory == true && replaced is not null)
                 {
-                    await Shown(destination, async () => { await destination.Storage.DeleteAsync(destination.Inside, Recursive: true, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+                    await Shown(destination, async () => { await fileSystem.Versions.DeleteAsync(destination.Storage, destination.Inside, Recursive: true, replaced, Account.Login, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
                     fileSystem.Locks.Release(destination.Storage, destination.Inside);
                     Record(ChangeKind.Removed, destination, destination.Inside, null, replaced);
                 }
 
             }
 
-            var entry = await Shown(source, () => source.Storage.MoveAsync(source.Inside, destination.Inside, Overwrite, CancellationToken)).ConfigureAwait(false);
+            StorageEntry  entry;
+            Kept?         kept = null;
+
+            try
+            {
+                entry = await Shown(source, () => {
+
+                            if (Overwrite && From != To && before is { IsDirectory: false })
+                                kept = fileSystem.Versions.KeepReplaced(destination.Storage, destination.Inside, replaced, Account.Login, null);
+
+                            return source.Storage.MoveAsync(source.Inside, destination.Inside, Overwrite, CancellationToken);
+
+                        }).ConfigureAwait(false);
+            }
+            catch
+            {
+                kept?.Undo();
+                throw;
+            }
 
             if (From != To)
             {
@@ -609,6 +658,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                     else
                         fileSystem.Quotas.Adjust(Account.Login, -replaced.Length);
                 }
+
+                fileSystem.Versions.Moved(source.Storage, source.Inside, destination.Inside, entry.IsDirectory, Account.Login);
 
                 Record(ChangeKind.Moved, destination, destination.Inside, source.Inside, entry);
 
@@ -694,7 +745,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             if (existing is not null)
             {
-                await Shown(destination, async () => { await destination.Storage.DeleteAsync(destination.Inside, Recursive: true, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
+                await Shown(destination, async () => { await fileSystem.Versions.DeleteAsync(destination.Storage, destination.Inside, Recursive: true, existing, Account.Login, CancellationToken).ConfigureAwait(false); return true; }).ConfigureAwait(false);
                 fileSystem.Locks.Release(destination.Storage, destination.Inside);
                 Record(ChangeKind.Removed, destination, destination.Inside, null, existing);
             }

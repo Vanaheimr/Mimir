@@ -31,6 +31,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// The configuration files of Mimir - the logins, the mounts - as JSON:
     /// read whole, and written whole under another name first, so that a
     /// crash in the middle of a save leaves the old file and not half a new one.
+    /// Readable by the server's user alone: some of them hold secrets.
     /// </summary>
     internal static class JsonFile
     {
@@ -93,30 +94,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                     T       Value)
         {
 
-            var directory = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(Path))!;
+            using var content = new MemoryStream();
 
-            Directory.CreateDirectory(directory);
+            JsonSerializer.Serialize(content, Value, Options);
+            content.Write("\n"u8);
 
-            var temporary = System.IO.Path.Join(directory, $".{System.IO.Path.GetFileName(Path)}.{Guid.NewGuid():N}.tmp");
-
-            try
-            {
-
-                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    JsonSerializer.Serialize(stream, Value, Options);
-                    stream.Write("\n"u8);
-                    stream.Flush(flushToDisk: true);
-                }
-
-                File.Move(temporary, Path, overwrite: true);
-
-            }
-            finally
-            {
-                if (File.Exists(temporary))
-                    File.Delete(temporary);
-            }
+            PrivateFiles.Write(Path, content.GetBuffer().AsSpan(0, (Int32) content.Length));
 
         }
 

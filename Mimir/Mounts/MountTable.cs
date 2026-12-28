@@ -370,6 +370,44 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region SetGrants(Path, Grants)
+
+        /// <summary>
+        /// Who may do what with the mount from now on, all at once: whoever is
+        /// not among them may nothing.
+        /// </summary>
+        public Mount SetGrants(VirtualPath              Path,
+                               IEnumerable<MountGrant>  Grants)
+        {
+
+            var grants = Grants.Where(grant => grant.Access != Access.None).ToList();
+
+            foreach (var grant in grants)
+                if (!MountGrant.IsPrincipal(grant.Principal, out var problem))
+                    throw new ArgumentException(problem, nameof(Grants));
+
+            if (grants.Select(grant => grant.Principal).Distinct(StringComparer.Ordinal).Count() != grants.Count)
+                throw new ArgumentException("Somebody is among them twice.", nameof(Grants));
+
+            Mount changed;
+
+            lock (padlock)
+            {
+
+                changed = (Find(Path) ?? throw new ArgumentException($"There is no mount at '{Path}'.", nameof(Path))) with { Grants = grants };
+
+                Replace([ .. mounts.Where(other => other.Path != Path), changed ]);
+
+            }
+
+            Raise();
+
+            return changed;
+
+        }
+
+        #endregion
+
         #region Remove(Path)
 
         /// <summary>

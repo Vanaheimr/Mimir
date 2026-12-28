@@ -37,7 +37,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// <remarks>
     /// <para>
     /// POST /api/v1/session with {"login", "password"} signs a browser in, GET
-    /// says who is signed in, DELETE signs out. The cookie is HttpOnly, Secure
+    /// says who is signed in, DELETE signs out, and POST session/password with
+    /// {"current", "new"} gives the login another password. The cookie is HttpOnly, Secure
     /// over TLS (and then named with the __Host- prefix, which pins it to this
     /// host and path) and SameSite=Strict.
     /// </para>
@@ -110,6 +111,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             API.AddHandler(HTTPPath.Root + "v1/session",  Protected(GetSession, Changes: false),     HTTPMethod.GET);
             API.AddHandler(HTTPPath.Root + "v1/session",  SignOut,                                   HTTPMethod.DELETE);
 
+            API.AddHandler(HTTPPath.Root + "v1/session/password",   Protected(ChangePassword, Changes: true),  HTTPMethod.POST);
             API.AddHandler(HTTPPath.Root + "v1/session/challenge",  Challenge,                       HTTPMethod.POST);
             API.AddHandler(HTTPPath.Root + "v1/session/key",        SignInWithKey,                   HTTPMethod.POST);
 
@@ -194,6 +196,93 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             }
 
             return Task.FromResult(NoContent(Request, response => response.SetCookie = HTTPCookies.Create(SessionCookie("", TimeSpan.Zero))));
+
+        }
+
+        #endregion
+
+
+        #region (private) ChangePassword(Request, Who)
+
+        /// <summary>
+        /// Another password for the login signed in, for who knows the one it
+        /// has. It ends every other session of the login - whoever changes a
+        /// password because somebody else has it wants just that - and this
+        /// browser goes on with a new one.
+        /// </summary>
+        private async Task<HTTPResponse> ChangePassword(HTTPRequest    Request,
+                                                        Authenticated  Who)
+        {
+
+            var json      = await ReadJSON(Request).ConfigureAwait(false);
+            var current   = (json?["current"] as JValue)?.Value as String;
+            var password  = (json?["new"]     as JValue)?.Value as String;
+
+            if (password is null)
+                return Error(Request, HTTPStatusCode.BadRequest, "BadRequest", "Change it with {\"current\": \"...\", \"new\": \"...\"}.");
+
+            if (Who.Account.Password is null)
+                return Error(Request, HTTPStatusCode.Conflict, "NoPassword", "This login has no password to change: who administers the server can give it one.");
+
+            if (ConfirmPassword(Request, Who, current) is HTTPResponse wrong)
+                return wrong;
+
+            if (!Accounts.IsPassword(password, out var tooShort))
+                return Error(Request, HTTPStatusCode.BadRequest, "BadPassword", tooShort);
+
+            var account  = FileSystem.Accounts.SetPassword(Who.Account.Login, password);
+            var address  = RemoteAddress(Request);
+            var ended    = Sessions.RemoveAll(account.Login);
+
+            Options.Logger.Log(LogLevel.Info, $"'{account.Login}' changed its password from {address}.");
+
+            if (Who.Session is not Session before || CookieToken(Request) is null)
+                return NoContent(Request);
+
+            var session  = Sessions.Create(account, address, before.KeyBlob, before.Passkey);
+            var answer   = await SessionJSON(account, session, Request.CancellationToken).ConfigureAwait(false);
+
+            answer["ended"] = Math.Max(0, ended - 1);
+
+            return JSONResponse(Request,
+                                HTTPStatusCode.OK,
+                                answer,
+                                response => response.SetCookie = HTTPCookies.Create(SessionCookie(session.Token, Options.SessionMaxAge)));
+
+        }
+
+        #endregion
+
+        #region (private) ConfirmPassword(Request, Who, Password)
+
+        /// <summary>
+        /// Null where the password is the one of the login signed in - or where
+        /// it has none - and the answer to send instead otherwise. A wrong one
+        /// counts as at the sign-in: a browser left open is no place to guess at.
+        /// </summary>
+        private HTTPResponse? ConfirmPassword(HTTPRequest    Request,
+                                              Authenticated  Who,
+                                              String?        Password)
+        {
+
+            if (Who.Account.Password is null)
+                return null;
+
+            var address = RemoteAddress(Request);
+
+            if (throttle.IsBlocked(address, out var retryAfter))
+                return TooManyAttempts(Request, retryAfter);
+
+            if (Password is not null && FileSystem.Accounts.Authenticate(Who.Account.Login, Password) is not null)
+                return null;
+
+            if (!String.IsNullOrEmpty(Password))
+            {
+                throttle.Failed(address);
+                Options.Logger.Log(LogLevel.Warning, $"Wrong password of '{Who.Account.Login}', signed in from {address}, where it was asked for once more.");
+            }
+
+            return Error(Request, HTTPStatusCode.Forbidden, "WrongPassword", "That is not the password you have now.");
 
         }
 
@@ -454,8 +543,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                            new JProperty("login",   Account.Login),
                            new JProperty("groups",  new JArray(Account.Groups)),
                            new JProperty("via",     Session is null           ? Via
-                                                  : Session.KeyBlob is null ? "session"
-                                                  :                           "key")
+                                                  : Session.KeyBlob is not null ? "key"
+                                                  : Session.Passkey is not null ? "passkey"
+                                                  :                               "session"),
+                           new JProperty("password",  Account.Password is not null),
+                           new JProperty("passkeys",  PasskeysForSignIn is not null),
+                           new JProperty("keepDays",  FileSystem.Versions.KeepFor.TotalDays),
+                           new JProperty("admin",     IsAdministrator(Account))
                        );
 
             if (Session is not null)

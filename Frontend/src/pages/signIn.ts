@@ -1,6 +1,7 @@
 import { api, ApiError } from '../api/client.ts';
 import { config } from '../config.ts';
 import { html, must, render } from '../html.ts';
+import { canUsePasskeys, signInWithPasskey } from '../passkeys/passkeys.ts';
 import type { Page } from '../router.ts';
 import { afterSignIn, session } from '../session.ts';
 
@@ -34,6 +35,7 @@ export const signInPage: Page = {
                     </label>
                     <div class="error-box" role="alert" hidden></div>
                     <button type="submit" class="button primary wide">Sign in</button>
+                    <button type="button" class="button wide passkey" hidden><i class="fa-solid fa-key" aria-hidden="true"></i> Sign in with a passkey</button>
                 </form>
                 <p class="muted small server-version"></p>
             </section>
@@ -88,9 +90,39 @@ export const signInPage: Page = {
 
         });
 
+        const passkey = must<HTMLButtonElement>(form, '.passkey');
+
+        passkey.addEventListener('click', async () => {
+
+            passkey.disabled = true;
+            show(null);
+
+            try
+            {
+
+                const info = await signInWithPasskey();
+
+                if (info !== null) {
+                    session.began(info);
+                    navigate(next, true);
+                }
+
+            }
+            catch (error)
+            {
+                show(error instanceof Error ? error.message : String(error));
+            }
+            finally
+            {
+                passkey.disabled = false;
+            }
+
+        });
+
         // Who answers, below the form - nice to know, not worth waiting for.
         api.status().
             then(status => {
+                passkey.hidden = status.passkeys !== true || !canUsePasskeys();
                 must<HTMLElement>(root, '.server-version').textContent =
                     `Mimir v${status.version}${status.hermod ? ` on Hermod v${status.hermod}` : ''} · frontend v${config.frontendVersion}`;
             }).

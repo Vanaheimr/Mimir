@@ -42,6 +42,47 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
 
+        #region Secret files
+
+        [Test]
+        [Platform(Exclude = "Win", Reason = "Modes are those of Linux and macOS.")]
+        [System.Runtime.Versioning.UnsupportedOSPlatform("windows")]
+        public void SecretFiles_AreForTheirOwnerAlone()
+        {
+
+            const UnixFileMode open = UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+                                      UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+
+            var config   = Path.Combine(directory, "config");
+            var replica  = Path.Combine(config, "replication");
+
+            new Accounts(Path.Combine(config, "users.json")).Add("alice", null);
+            new Peers   (Path.Combine(config, "peers.json")).Add("b", new Uri("https://b.example.org/"), Peers.NewSecret(), null);
+
+            using (var log = new ReplicationLog(replica))
+                log.Append("config", VirtualPath.Parse("/totp/alice"), new ReplicaState(VersionVector.Empty, ReplicaKind.Document, false, 0, 0, null, "{}", log.NodeId));
+
+            foreach (var path in Directory.EnumerateFileSystemEntries(config, "*", SearchOption.AllDirectories).Prepend(config))
+                Assert.That(File.GetUnixFileMode(path) & open, Is.EqualTo(UnixFileMode.None), path);
+
+            // As an earlier version left them.
+            var journal  = Path.Combine(replica, "journal.jsonl");
+            var half     = Path.Combine(replica, $".node.json.{Guid.NewGuid():N}.tmp");
+            File.WriteAllText(half, "half");
+            File.SetUnixFileMode(journal, File.GetUnixFileMode(journal) | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            File.SetUnixFileMode(replica, File.GetUnixFileMode(replica) | open);
+
+            Assert.That(PrivateFiles.IsPrivate(replica),                           Is.False);
+            Assert.That(PrivateFiles.Restrict(replica, out var problems),          Is.EqualTo(2));
+            Assert.That(problems,                                                  Is.Empty);
+            Assert.That(File.GetUnixFileMode(journal) & open,                      Is.EqualTo(UnixFileMode.None));
+            Assert.That(PrivateFiles.IsPrivate(replica),                           Is.True);
+            Assert.That(File.Exists(half),                                         Is.False);
+
+        }
+
+        #endregion
+
         #region Accounts
 
         [TestCase("alice")]

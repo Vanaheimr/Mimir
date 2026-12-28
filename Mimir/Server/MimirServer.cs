@@ -185,6 +185,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public TotpSecrets?                Totp                { get; init; }
 
+        /// <summary>
+        /// The passkeys of the logins, to sign in to the frontend with; null
+        /// for those the replication keeps, or none.
+        /// </summary>
+        public Passkeys?                   Passkeys            { get; init; }
+
+        /// <summary>
+        /// The domain new passkeys are for; null for the host name they are
+        /// made at. Servers that replicate need a domain they are all below -
+        /// "example.org" for files-a.example.org and files-b.example.org - for
+        /// a passkey to work at each of them.
+        /// </summary>
+        public String?                     PasskeyDomain       { get; init; }
+
+        /// <summary>
+        /// Who administers the server in the browser, and what they may do
+        /// there; null for nobody.
+        /// </summary>
+        public Administration?             Administration      { get; init; }
+
     }
 
 
@@ -216,6 +236,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         private readonly DateTimeOffset  startedAt  = DateTimeOffset.UtcNow;
         private readonly LoginThrottle   throttle;
+        private readonly ITimer          versionsSweeper;
 
         #endregion
 
@@ -293,6 +314,20 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             this.Sessions    = new SessionStore(Options.SessionIdleTimeout, Options.SessionMaxAge, Options.Clock);
             this.throttle    = Options.Throttle ?? new LoginThrottle(Options.Clock);
             this.Uploads     = new UploadTable(Options.UploadIdleTimeout, Options.Clock);
+
+            // A passkey taken from a login - here, or at another server - ends
+            // the sessions it began.
+            if (PasskeysForSignIn is Passkeys passkeys)
+                passkeys.Changed += PasskeysChanged;
+
+            // What is kept, and for how long: looked at soon after the start,
+            // and every hour.
+            this.versionsSweeper = (Options.Clock ?? TimeProvider.System).CreateTimer(
+                                       _ => _ = SweepVersions(),
+                                       null,
+                                       TimeSpan.FromMinutes(1),
+                                       TimeSpan.FromHours(1)
+                                   );
 
         }
 
@@ -387,7 +422,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             MapSession(api);
             MapFiles  (api);
+            MapVersions(api);
+            MapPasskeys(api);
+            MapAdministration(api);
             MapShares (api);
+            MapDrops  (api);
             MapSync   (api);
             MapFeed   (api);
             MapReplication(api);
@@ -413,6 +452,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                            new JProperty("service",    Options.ServerName),
                            new JProperty("version",    Version),
                            new JProperty("hermod",     typeof(HTTPServer).Assembly.GetName().Version?.ToString(3)),
+                           new JProperty("passkeys",   PasskeysForSignIn is not null && Settings(Request) is not null),
                            new JProperty("startedAt",  startedAt.ToString("o")),
                            new JProperty("timestamp",  DateTimeOffset.UtcNow.ToString("o"))
                        )
@@ -471,6 +511,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 web.AddHandler(HTTPPath.Root + "s/{token}",                spa.HandleAsync, HTTPMethod: method);
                 web.AddHandler(HTTPPath.Root + "s/{token}/{folder..}",     spa.HandleAsync, HTTPMethod: method);
                 web.AddHandler(HTTPPath.Root + "shares",                   spa.HandleAsync, HTTPMethod: method);
+                web.AddHandler(HTTPPath.Root + "trash",                    spa.HandleAsync, HTTPMethod: method);
+                web.AddHandler(HTTPPath.Root + "account",                  spa.HandleAsync, HTTPMethod: method);
+                web.AddHandler(HTTPPath.Root + "admin",                    spa.HandleAsync, HTTPMethod: method);
             }
 
         }
@@ -616,6 +659,33 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
+        #region (private) SweepVersions()
+
+        private Int32 sweeping;
+
+        private async Task SweepVersions()
+        {
+
+            if (Interlocked.Exchange(ref sweeping, 1) == 1)
+                return;
+
+            try
+            {
+                await FileSystem.Versions.SweepAsync().ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                Options.Logger.Log(LogLevel.Warning, $"Old versions and trash could not be looked through: {e.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref sweeping, 0);
+            }
+
+        }
+
+        #endregion
+
         #region DisposeAsync()
 
         /// <summary>
@@ -623,6 +693,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         public async ValueTask DisposeAsync()
         {
+
+            if (PasskeysForSignIn is Passkeys passkeys)
+                passkeys.Changed -= PasskeysChanged;
+
+            await versionsSweeper.DisposeAsync().ConfigureAwait(false);
             await HTTPServer.Stop().ConfigureAwait(false);
             await Uploads.DisposeAsync().ConfigureAwait(false);
         }

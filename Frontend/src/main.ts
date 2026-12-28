@@ -15,11 +15,14 @@ import { Router, type Page } from './router.ts';
 import { session, signInURL } from './session.ts';
 import { attachUploadPanel, uploadsPending } from './uploads.ts';
 
+import { accountPage }  from './pages/account.ts';
+import { adminPage }    from './pages/admin.ts';
 import { filesPage }    from './pages/files.ts';
 import { notFoundPage } from './pages/notFound.ts';
 import { sharedPage }   from './pages/shared.ts';
 import { sharesPage }   from './pages/shares.ts';
 import { signInPage }   from './pages/signIn.ts';
+import { trashPage }    from './pages/trash.ts';
 import { isPublic }     from './shares/logic.ts';
 
 
@@ -54,6 +57,9 @@ const router = new Router({
         { path: '/files',    page: filesPage  },
         { path: '/files/*',  page: filesPage  },
         { path: '/shares',   page: sharesPage },
+        { path: '/trash',    page: trashPage  },
+        { path: '/account',  page: accountPage },
+        { path: '/admin',    page: adminPage  },
         { path: '/s/:token',          page: sharedPage },
         { path: '/s/:token/*',        page: sharedPage }
     ],
@@ -101,9 +107,11 @@ session.subscribe(current => {
                 <span class="quota-text">${formatBytes(quota.used)} / ${formatBytes(quota.limit)}</span>
             </span>` : ''}
         <a class="nav-link" href="/shares" title="The links you shared"><i class="fa-solid fa-share-nodes" aria-hidden="true"></i> Shared links</a>
-        <span class="user-name" title="${current.login}${current.groups.length > 0 ? ' - in ' + current.groups.join(', ') : ''}">
+        ${current.keepDays ? html`<a class="nav-link" href="/trash" title="What was removed"><i class="fa-solid fa-trash-can" aria-hidden="true"></i> Trash</a>` : ''}
+        ${current.admin ? html`<a class="nav-link" href="/admin" title="Logins, shared folders and other servers"><i class="fa-solid fa-gear" aria-hidden="true"></i> Administration</a>` : ''}
+        <a class="nav-link user-name" href="/account" title="${current.login}${current.groups.length > 0 ? ' - in ' + current.groups.join(', ') : ''}: password and passkeys">
             <i class="fa-solid fa-user" aria-hidden="true"></i> ${current.login}
-        </span>
+        </a>
         <button type="button" class="button" data-action="signout">Sign out</button>
     `);
 

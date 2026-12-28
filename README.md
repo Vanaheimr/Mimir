@@ -8,16 +8,18 @@ directory and the server's shared directories it may see, and an HTTP server —
 
 The program that runs it, with its switches, banner and command line, is
 [MimirCLI](https://github.com/Vanaheimr/MimirCLI), which carries this
-repository as a submodule beside Hermod and Styx.
+repository as a submodule beside Hermod, Styx, MetrologicalCBOR.NET and
+TOTP.NET.
 
-> **Status: early.** The virtual file system, logins, mounts, the HTTP API
-> — signing in, listing, downloading with ranges, streamed uploads, folders,
-> removing and moving — a file browser on it, an SSH server for the
-> administrators' command line, links for people without a login,
-> WebDAV with locks, SFTP, the basics of sync, servers that replicate among
-> themselves, and the library of the sync clients — `MimirSyncClient` — are
-> there and tested. The clients for Windows, macOS and Linux that use it are
-> next.
+> **Status: in use.** The virtual file system with a trash and old versions,
+> logins with passwords and passkeys, mounts, the HTTP API, a file browser on
+> it with the administration of the server, an SSH server for the
+> administrators' command line, links and letter boxes for people without a
+> login, WebDAV with locks, SFTP, sync over HTTPS and SSH, servers that
+> replicate among themselves, and the library of the sync clients —
+> `MimirSyncClient` — are there and tested. The client for Windows, macOS and
+> Linux that uses it is [MimirSyncClientCLI](https://github.com/Vanaheimr/MimirSyncClientCLI).
+> There are no releases or packages yet: it is built from source.
 
 ## What is where
 
@@ -25,14 +27,15 @@ repository as a submodule beside Hermod and Styx.
 |--------|------|
 | `Mimir/FileSystem/` | `VirtualPath` — the only way a path gets in, refusing `..`, device names, trailing dots, control characters; `VirtualFileSystem` and the per-login `FileSystemView` that decides who sees and may change what |
 | `Mimir/Storage/` | `IStorage` and its two implementations: `LocalStorage` (a directory on disk, jailed: no link below it is followed, writes are atomic) and `MemoryStorage` (for tests) |
-| `Mimir/Accounts/` | the logins in `users.json`, passwords as PBKDF2 PHC strings via Hermod's `SecurePassword`; a new one has 12 characters at least (`Accounts.MinPasswordLength`), those it has already are kept |
+| `Mimir/Accounts/` | the logins in `users.json`, passwords as PBKDF2 PHC strings via Hermod's `SecurePassword`; a new one has 12 characters at least (`Accounts.MinPasswordLength`), those it has already are kept; `Passkeys`, one JSON file per login |
+| `Mimir/Versions/` | `Versions`: the trash and the old versions of files, kept beside what they are of. See below |
 | `Mimir/Mounts/` | the mounts in `mounts.json`, with grants for a login, `@group` or `*`, read or read-write |
 | `Mimir/Locks/` | `LockTable`: WebDAV's write locks, in memory — the virtual file system checks them for every protocol. See below |
 | `Mimir/WebDAV/` | `IfHeader`, the If header of RFC 4918, parsed |
 | `Mimir/Shares/` | the links for people without a login in `shares.json` — only the hashes of their tokens. See below |
 | `Mimir/SSH/` | `MimirSshServer`: Hermod's SSH server, public keys only, with `SshKeys` — one OpenSSH authorized_keys file per login — and `MimirSftpFileSystem`, the virtual file system over SFTP. See below |
 | `Mimir/Replication/` | `Replicator`: two or more servers that keep their files and logins alike — `ReplicationLog` (the journal of everything replicated, with a `VersionVector` per file), `Peers` (the other servers, in `peers.json`). See below |
-| `Mimir/Server/` | `MimirServer`: Hermod's HTTP server, the API under `/api` (sessions in `MimirServer.Session.cs`, files in `MimirServer.Files.cs`, links in `MimirServer.Shares.cs`), WebDAV under `/dav` (`MimirServer.WebDAV.cs`), and the frontend as a single-page application with a strict CSP; `SessionStore`, `LoginThrottle`, and `FileHTTP` for ranges and preconditions |
+| `Mimir/Server/` | `MimirServer`: Hermod's HTTP server, the API under `/api` (sessions in `MimirServer.Session.cs`, files in `MimirServer.Files.cs`, links in `MimirServer.Shares.cs`, letter boxes in `MimirServer.Drops.cs`, trash and versions in `MimirServer.Versions.cs`, passkeys in `MimirServer.Passkeys.cs`, the administration in `MimirServer.Administration.cs`), WebDAV under `/dav` (`MimirServer.WebDAV.cs`), and the frontend as a single-page application with a strict CSP; `SessionStore`, `LoginThrottle`, and `FileHTTP` for ranges and preconditions |
 | `MimirSyncClient/` | the library of the sync clients — a project of its own, which needs nothing of the server: `SyncFolder` keeps a folder alike with one on the servers, `ServerPool` goes to the next server where one is down, `MimirApi` is the HTTP API it uses. See below |
 | `Frontend/` | the web frontend: TypeScript, SCSS, webpack — no framework. Built by `Mimir.csproj` and embedded into the assembly. See below |
 | `MimirTests/` | NUnit tests of all of the above — the sync client's with two servers that replicate, one of which goes down |
@@ -63,7 +66,11 @@ file system as the login sees it, each segment percent-encoded on its own.
 |---------|--------------|
 | `GET status` | who the server is — the only request without a login |
 | `POST session` `{"login", "password"}` | signs a browser in: a session cookie, HttpOnly, SameSite=Strict, `__Host-` and Secure over TLS |
-| `GET session` / `DELETE session` | who is signed in, with its `"quota"` and `"via"` (`session`, `basic`, `key`, `totp`) / signing out |
+| `GET session` / `DELETE session` | who is signed in, with its `"quota"` and `"via"` (`session`, `passkey`, `basic`, `key`, `totp`) / signing out |
+| `POST session/password` `{"current", "new"}` | another password for one's own login — every session of it ends, and this browser gets a new one; `403` `WrongPassword`, which counts as a wrong sign-in does |
+| `POST session/passkey/options`, `POST session/passkey`, `passkeys` | [passkeys](#passkeys) |
+| `versions/{path}`, `trash` | [trash and old versions](#trash-and-old-versions) |
+| `admin/…` | [the administration](#the-administration) |
 | `POST session/challenge`, `POST session/key` | signing in with an SSH key the login has — see [Signing in without a password](#signing-in-without-a-password) |
 | `GET list/{path}` | the entry, and for a directory what is in it; `?hashes` with the SHA-256 of every file |
 | `GET`, `HEAD files/{path}` | a file: one byte range with `Range`, `304` with `If-None-Match` or `If-Modified-Since`, `412` with `If-Match`; `?download` to save rather than show |
@@ -148,6 +155,71 @@ password:
 Both are replicated like the logins: the keys and the secrets go to every
 server that keeps alike with this one, so a client that goes to another
 server signs in there as well.
+
+### Passkeys
+
+WebAuthn, by Hermod: a passkey stands for the password and a second factor in
+one, so the authenticator has to check who holds it — a PIN, a finger, a
+face — every time.
+
+| Request | What it does |
+|---------|--------------|
+| `POST session/passkey/options` | `{"ceremony", "options"}`: what `navigator.credentials.get()` is to be asked for |
+| `POST session/passkey` `{"ceremony", "credential"}` | signs the browser in, as `POST session` does |
+| `GET passkeys` | the login's own: `{"domain", "passkeys": [{"id", "name", "domain", "created", "lastUsed", "synced"}]}` |
+| `POST passkeys/options` `{"password"}` | what `navigator.credentials.create()` is to be asked for — with the password once more, so that a browser left open is no way to a passkey |
+| `POST passkeys` `{"ceremony", "name", "credential"}` | the new one kept; 20 per login at most |
+| `DELETE passkeys/{id}` | one gone, and the sessions it began with it |
+
+A challenge is good once, within two minutes. A passkey is for one domain:
+the host name the browser was at, or `PasskeyDomain`; at a bare address there
+are none. A new password leaves passkeys as they are.
+
+### Trash and old versions
+
+What is removed or replaced through Mimir, by whatever protocol, is kept for
+`Versions.KeepFor` (none by default, 30 days in MimirCLI).
+
+| Request | What it does |
+|---------|--------------|
+| `GET versions/{path}`, `?id=` | the old versions of a file, the newest first / the content of one, always a download |
+| `POST versions/{path}` `{"restore": id}` | the file with the content of that one; what it is now becomes an old version |
+| `GET trash/{path}` | what was removed below the path |
+| `POST trash/{path}` `{"restore": id}` | it is back — beside what is there by now, where something is |
+| `DELETE trash/{path}?id=`, `?all` | one thing, or everything below the path, gone for good |
+
+- Of a file that changes often not every version stays: one a minute of the
+  last hour, one an hour of the last day, one a day before that.
+- Who may change a place may bring back and remove for good there; who may
+  read it sees what is kept.
+- It does not count toward a quota, but a login with one keeps as much again
+  in old versions and trash at most. When the disk runs full, the oldest goes
+  first — nothing of the last hour, though.
+- Every server keeps its own; bringing something back is a change, which
+  replicates. Changes on the disk behind Mimir's back are not kept.
+
+### The administration
+
+With `MimirServerOptions.Administration`, for the logins of its `Group`
+alone — `403` for everybody else.
+
+| Request | What it does |
+|---------|--------------|
+| `GET`, `POST admin/accounts` | the logins / `{"login", "password" or "generate": true, "groups", "quota"}`: a new one, a made-up password in the answer as `"generated"`, this once |
+| `PATCH`, `DELETE admin/accounts/{login}`, `DELETE …/sessions` | any of these changed / the login gone, its files stay / signed out everywhere |
+| `GET`, `POST admin/mounts` | the mounts / `{"path", "directory", "create", "grants": [{"principal", "access"}]}`: a new one |
+| `PATCH`, `DELETE admin/mounts/{path}` | `{"grants"}`: who may do what from now on / the mount gone, what is in it stays |
+| `GET`, `POST admin/peers`, `DELETE admin/peers/{name}`, `POST admin/peers/sync` | the other servers |
+| `POST admin/confirm` `{"password"}` | the password once more |
+
+- A change needs a session that began, or was confirmed with the password,
+  within the last 15 minutes: `403` `ConfirmPassword` otherwise.
+- `Administration.WhyNotMount` says which directories the browser may not
+  mount. Without it, none: whoever got hold of an administrator's browser
+  would otherwise read every file the server's process can.
+- The last login of the group can neither be removed nor leave it, and nobody
+  removes the login they are signed in with.
+- Every change is in the log, with who made it and from where.
 
 ## Sync
 
@@ -241,9 +313,11 @@ no master, every one takes changes, and they hand them on to each other.
 **What replicates.** The private directory of every login; every mount that
 the other server has at the same path — the directory it is in may differ,
 and a mount only one server has stays its own; the logins with their
-passwords, groups and quotas, their SSH keys, and the links for people
-without a login. Not the mounts themselves (each server has its own disks),
-nor the WebDAV locks, the browsers signed in, the uploads in pieces going
+passwords, groups and quotas, their SSH keys, one-time password secrets and
+passkeys, and the links and letter boxes for people without a login. A server
+older than passkeys and letter boxes ignores them, and is not told again:
+update all of them before the first is made. Not the mounts themselves (each server has its own disks),
+nor the trash and the old versions, the WebDAV locks, the browsers signed in, the uploads in pieces going
 on, or the change journal of the sync clients: those are each server's own.
 
 **How.** Every server keeps the state of everything it replicates in
@@ -405,6 +479,28 @@ change. Optionally it ends at a time, and asks for a password.
 - An expired link stops working at once, and leaves `shares.json` with the
   next change.
 
+### Letter boxes
+
+A folder shared with `"kind": "drop"` takes files from whoever has the link,
+and shows nothing. `POST shares` takes `"label"` — what visitors read above
+it — and `"maxBytes"` as well: 10 GiB where it is not said, `null` for no
+limit. `GET shares` has them with `"kind"` and `"received"`, how much arrived
+at this server.
+
+| Request | What it does |
+|---------|--------------|
+| `GET shared/{token}` | `{"locked", "expires", "kind": "drop", "label"}` — never the folder's name |
+| `POST shared/{token}/uploads` `{"name", "length", "sha256"}` | begins a file; the length has to be said |
+| `GET`, `HEAD`, `PATCH`, `DELETE shared/{token}/uploads/{id}` | as [uploads in pieces](#sync) |
+
+- **Nothing is told**: listing and downloading are `403`, a name that is taken
+  becomes `plan (2).pdf` without a word, and errors name no path.
+- **Nothing is replaced or removed**, and what arrived cannot be had back.
+- **It cannot fill the disk**: a twentieth of it, or 10 GiB, stays free, 32
+  files arrive at once at most, and `maxBytes` counts what is on its way.
+- A link to read takes no uploads (`403`), and a link to one file shows that
+  file alone.
+
 ## WebDAV
 
 Below `/dav` the virtual file system is a network drive: RFC 4918, class 1
@@ -448,8 +544,8 @@ sessions.
   shows the lock to everybody, and its token only to its holder.
 - **The virtual file system checks the locks, not WebDAV.** The JSON API,
   which cannot give a token along, finds what is locked `Locked` (423) — a
-  file somebody has open in Word is not replaced through the file browser;
-  so will SFTP.
+  file somebody has open in Word is not replaced through the file browser —
+  nor over SFTP.
 - Depth 0 on a directory keeps what is in it: nothing added to it, nothing
   taken from it without the token. A file in it may change.
 - A lock does not go along with what it is on: moved away or removed, it
@@ -571,10 +667,18 @@ last name ends in.
   site, whatever `?next=` says.
 - Folders first, names in natural order ("file 2" before "file 10"); sort by
   name, size or time, kept in the browser.
-- Uploads by button or by dropping files, one after the other, with
-  progress, in a panel that stays while you go to other folders. A file of
-  the same name is replaced only when you say so. Dropped folders are left
-  out for now.
+- Uploads by button or by dropping, files and whole folders — empty ones,
+  too —, one after the other, with progress, in a panel that stays while you
+  go to other folders. A file of the same name is replaced only when you say
+  so, for one or for all of them.
+- **A connection that breaks costs a pause, not the upload**: files above
+  8 MiB go in pieces and go on where they were. One that was not finished
+  when the page was closed is named in the panel, and goes on once the same
+  file is picked for the same folder again, within a day.
+- **Trash** and the old versions of a file, brought back with one click.
+- **Your login**, behind its name: another password, and passkeys.
+- **Administration**, for those who may: logins, shared folders, other
+  servers.
 - Pictures, video, sound and short texts open in a preview, with the arrow
   keys for the next and the previous; everything else is a download.
 - New folder, rename, delete — with the server's rules for names checked
@@ -583,10 +687,12 @@ last name ends in.
   at the prompt — leads to signing in, and back.
 - Share a file or folder with the share button: for 7 days, 1, 30 or until
   taken back, with a password or without; the link is shown once, to copy.
+  A folder can be a letter box instead.
   **Shared links** at the top lists the login's links, and takes them back.
 - `/s/<token>` is the page of a link, without a login: the file to download,
   with a preview of pictures, video and sound, or the folder to look through
-  — or the question for its password.
+  — or a place to drop files onto, for a letter box, or the question for its
+  password.
 - **Live**: what changes — in another tab, over WebDAV or SFTP, from a sync
   client — shows up in the folder shown without a click on Refresh. The page
   listens to `GET changes/stream` while somebody is signed in, and reads a
@@ -597,14 +703,15 @@ last name ends in.
   is used — yellow from 90 %, red when full — and moves with every change in
   `/home`. An upload that does not fit is refused before it is sent.
 
-`src/browser/logic.ts`, `src/changes/logic.ts`, `src/shares/logic.ts` and
+`src/browser/logic.ts`, `src/changes/logic.ts`, `src/shares/logic.ts`,
+`src/uploads/logic.ts`, `src/admin/logic.ts`, `src/passkeys/encoding.ts` and
 `src/navigation.ts` are pure and checked by `npm test`; so are
 `src/api/paths.ts` and `src/format.ts`.
 
 ## Build and test
 
-Mimir builds within the MimirCLI checkout, where Hermod and Styx sit beside it
-in `libs/`:
+Mimir builds within the MimirCLI checkout, where Hermod, Styx,
+MetrologicalCBOR.NET and TOTP.NET sit beside it in `libs/`:
 
 ```powershell
 dotnet test "D:\path\to\MimirCLI\libs\Mimir\MimirTests\MimirTests.csproj"
@@ -614,7 +721,7 @@ dotnet test "D:\path\to\MimirCLI\libs\Mimir\MimirTests\MimirTests.csproj"
 npm --prefix "D:\path\to\MimirCLI\libs\Mimir\Frontend" test
 ```
 
-The first build runs `npm install` and webpack, so Node.js 22.15 or newer has to
+The first build runs `npm install` and webpack, so Node.js 22.18 or newer has to
 be on the PATH. `-p:SkipFrontendBuild=true` skips both and embeds whatever
 `Frontend/dist` holds; `npm run watch` in `Frontend/` together with MimirCLI's
 `--frontend <dist>` serves the frontend from disk while it is worked on.

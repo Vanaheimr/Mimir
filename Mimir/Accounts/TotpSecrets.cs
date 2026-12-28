@@ -259,7 +259,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 else
                 {
 
-                    System.IO.Directory.CreateDirectory(Directory!);
+                    PrivateFiles.CreateDirectory(Directory!);
 
                     var temporary = file + ".tmp";
 

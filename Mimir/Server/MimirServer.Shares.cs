@@ -37,7 +37,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// <remarks>
     /// <list type="table">
     ///   <item><term>GET /api/v1/shares</term><description>the shares of the login signed in</description></item>
-    ///   <item><term>POST /api/v1/shares</term><description>{"path", "expires", "password"}: a new one, with the token of its link - shown this once</description></item>
+    ///   <item><term>POST /api/v1/shares</term><description>{"path", "expires", "password"}: a new one, with the token of its link - shown this once; with "kind": "drop", "label" and "maxBytes" a letter box, see MimirServer.Drops.cs</description></item>
     ///   <item><term>DELETE /api/v1/shares/{id}</term><description>one of them gone</description></item>
     ///   <item><term>GET /api/v1/shared/{token}</term><description>what the link is: its name and type, or only that it asks for a password</description></item>
     ///   <item><term>POST /api/v1/shared/{token}/unlock</term><description>{"password"}: a cookie that opens it, for this browser</description></item>
@@ -90,12 +90,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             API.AddHandler(HTTPPath.Root + SharedRoute + "/{token}/unlock",  UnlockShare,                            HTTPMethod.POST);
 
             foreach (var route in new[] { "/{token}/list", "/{token}/list/{path..}" })
-                API.AddHandler(HTTPPath.Root + SharedRoute + route,  Shared(SharedList),  HTTPMethod.GET);
+                API.AddHandler(HTTPPath.Root + SharedRoute + route,  Shared(SharedList, For: ShareKind.Read),  HTTPMethod.GET);
 
             foreach (var route in new[] { "/{token}/files", "/{token}/files/{path..}" })
             {
-                API.AddHandler(HTTPPath.Root + SharedRoute + route,  Shared(SharedDownload),  HTTPMethod.GET);
-                API.AddHandler(HTTPPath.Root + SharedRoute + route,  Shared(SharedDownload),  HTTPMethod.HEAD);
+                API.AddHandler(HTTPPath.Root + SharedRoute + route,  Shared(SharedDownload, For: ShareKind.Read),  HTTPMethod.GET);
+                API.AddHandler(HTTPPath.Root + SharedRoute + route,  Shared(SharedDownload, For: ShareKind.Read),  HTTPMethod.HEAD);
             }
 
         }
@@ -130,6 +130,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var pathText  = (json?["path"]     as JValue)?.Value as String;
             var expires   = (json?["expires"]  as JValue)?.Value;
             var password  = (json?["password"] as JValue)?.Value;
+            var kindText  = (json?["kind"]     as JValue)?.Value;
+            var label     = (json?["label"]    as JValue)?.Value;
+            var maxBytes  = (json?["maxBytes"] as JValue)?.Value;
+            var isDrop    = kindText is "drop";
+
+            if (kindText is not null and not "read" and not "drop" ||
+                (label    is not null && (!isDrop || label is not String { Length: <= Shares.MaxLabelLength })) ||
+                (maxBytes is not null && (!isDrop || maxBytes is not Int64 or <= 0L)))
+                return Error(Request, HTTPStatusCode.BadRequest, "BadRequest",
+                             $"A letter box is {{\"kind\": \"drop\", \"label\": \"{Shares.MaxLabelLength} characters at most\" or null, \"maxBytes\": how much may arrive, or null}} besides the rest.");
 
             if (pathText is null ||
                 (expires  is not null and not String and not DateTime and not DateTimeOffset) ||
@@ -169,9 +179,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (!entry.CanWrite)
                 throw new VirtualFileSystemException(VirtualFileSystemError.AccessDenied, $"You may read '{path}', and not share it.");
 
-            var (share, token) = Shares.Create(Who.Account.Login, path, until, password as String);
+            if (isDrop && !entry.IsDirectory)
+                throw new VirtualFileSystemException(VirtualFileSystemError.NotADirectory, $"'{path}' is a file: a letter box is a directory.");
 
-            Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' shared {path} as {share.Id}" +
+            var (share, token) = Shares.Create(Who.Account.Login,
+                                               path,
+                                               until,
+                                               password as String,
+                                               isDrop ? ShareKind.Drop : ShareKind.Read,
+                                               label as String,
+                                               // Not said at all, unlike null, is not without a limit.
+                                               isDrop && json!["maxBytes"] is null ? DefaultDropBytes : maxBytes as Int64?);
+
+            Options.Logger.Log(LogLevel.Info, $"'{Who.Account.Login}' {(isDrop ? "made a letter box of" : "shared")} {path} as {share.Id}" +
                                               $"{(share.Expires is DateTimeOffset expiresAt ? $", until {expiresAt.ToUniversalTime():u}" : "")}" +
                                               $"{(share.HasPassword ? ", with a password" : "")}.");
 
@@ -207,7 +227,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #endregion
 
 
-        #region (private) Shared(Handler, MustBeOpen = true)
+        #region (private) Shared(Handler, MustBeOpen = true, For = null)
 
         /// <summary>
         /// A handler for a link: the share it names, the view of the login
@@ -217,7 +237,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// own paths.
         /// </summary>
         private HTTPDelegate Shared(Func<HTTPRequest, Share, FileSystemView, VirtualPath, Task<HTTPResponse>>  Handler,
-                                    Boolean                                                                   MustBeOpen = true)
+                                    Boolean                                                                   MustBeOpen = true,
+                                    ShareKind?                                                                For        = null)
 
             => async request => {
 
@@ -240,6 +261,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                    if (MustBeOpen && !IsOpen(request, share))
                        return PasswordRequired(request);
+
+                   if (For is ShareKind kind && kind != share.Kind)
+                       return Error(request, HTTPStatusCode.Forbidden, VirtualFileSystemError.AccessDenied.ToString(),
+                                    share.Kind == ShareKind.Drop
+                                        ? "This link is for sending files: what is behind it is not shown."
+                                        : "This link is for reading: nothing can be sent through it.");
 
                    var view = FileSystem.For(account);
 
@@ -280,6 +307,16 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             if (json["locked"]!.Value<Boolean>())
                 return JSONResponse(Request, HTTPStatusCode.OK, json);
+
+            json["kind"] = KindName(Share.Kind);
+
+            // Not the name of the directory, nor how much is in it: what
+            // whoever made it wants visitors to read, and nothing else.
+            if (Share.Kind == ShareKind.Drop)
+            {
+                json["label"] = Share.Label;
+                return JSONResponse(Request, HTTPStatusCode.OK, json);
+            }
 
             json["entry"] = SharedEntryJSON(await View.StatAsync(Share.Path, Request.CancellationToken).ConfigureAwait(false), VirtualPath.Root);
 
@@ -517,14 +554,31 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// A share, as its login sees it.
         /// </summary>
         private static JObject ShareJSON(Share Share)
+        {
 
-            => new (
-                   new JProperty("id",        Share.Id),
-                   new JProperty("path",      Share.Path.ToString()),
-                   new JProperty("created",   Share.Created.ToUniversalTime().ToString("o")),
-                   new JProperty("expires",   Share.Expires?.ToUniversalTime().ToString("o")),
-                   new JProperty("password",  Share.HasPassword)
-               );
+            var json = new JObject(
+                           new JProperty("id",        Share.Id),
+                           new JProperty("path",      Share.Path.ToString()),
+                           new JProperty("created",   Share.Created.ToUniversalTime().ToString("o")),
+                           new JProperty("expires",   Share.Expires?.ToUniversalTime().ToString("o")),
+                           new JProperty("password",  Share.HasPassword),
+                           new JProperty("kind",      KindName(Share.Kind))
+                       );
+
+            if (Share.Kind == ShareKind.Drop)
+            {
+                json["label"]     = Share.Label;
+                json["maxBytes"]  = Share.MaxBytes;
+                json["received"]  = Share.Received;
+            }
+
+            return json;
+
+        }
+
+        private static String KindName(ShareKind Kind)
+
+            => Kind == ShareKind.Drop ? "drop" : "read";
 
         /// <summary>
         /// A file or directory below a link: its path relative to what is

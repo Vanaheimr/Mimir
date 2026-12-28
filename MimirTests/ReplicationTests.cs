@@ -93,7 +93,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
                 var shares     = new Shares(null);
                 var log        = new ReplicationLog(Path.Combine(root, "replication"));
                 var peers      = new Peers(null);
-                var replicator = new Replicator(fileSystem, sshKeys, shares, log, peers, Totp: new TotpSecrets(Path.Combine(root, "totp"))) {
+                var replicator = new Replicator(fileSystem, sshKeys, shares, log, peers, Totp: new TotpSecrets(Path.Combine(root, "totp")), Passkeys: new Passkeys(Path.Combine(root, "passkeys"))) {
                                      PollWait  = TimeSpan.FromSeconds(5),
                                      RetryMin  = TimeSpan.FromMilliseconds(200)
                                  };
@@ -491,6 +491,73 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         #endregion
 
         #region The configuration
+
+        [Test]
+        public async Task LetterBoxes_AndPasskeys_Replicate_AsDocumentsOfTheirOwn()
+        {
+
+            var (drop, token)  = a.Shares.Create("alice", P("/team"), Kind: ShareKind.Drop, Label: "Hello", MaxBytes: 1000);
+            var passkey        = new Hermod.Passkeys.Passkey("an-id", [ 1, 2, 3 ], -7, 0, [ "internal" ], true, true, true, Guid.Empty, "Laptop", DateTimeOffset.UtcNow, null);
+
+            a.Shares.Arrived(drop.Id, 100);
+            a.Replicator.Passkeys.Add("alice", new LoginPasskey(passkey, "example.org"));
+
+            await SyncAll();
+
+            var there = b.Shares.Find(token);
+
+            Assert.That(there?.Kind,      Is.EqualTo(ShareKind.Drop), "never as a link to read");
+            Assert.That(there!.Label,     Is.EqualTo("Hello"));
+            Assert.That(there.MaxBytes,   Is.EqualTo(1000));
+            Assert.That(there.Received,   Is.Zero, "every server counts its own");
+
+            // A server from before letter boxes knows "shares" only, and would
+            // show the directory to whoever has the link.
+            var documents = b.Log.Below("config", VirtualPath.Root).Select(entry => entry.Path.ToString()).ToArray();
+
+            Assert.That(documents, Does.Contain($"/drops/{drop.Id}"));
+            Assert.That(documents, Does.Not.Contain($"/shares/{drop.Id}"));
+
+            var other = b.Replicator.Passkeys.Of("alice").Single();
+
+            Assert.That(other.Domain,             Is.EqualTo("example.org"));
+            Assert.That(other.Passkey.PublicKey,  Is.EqualTo(new Byte[] { 1, 2, 3 }));
+
+            b.Shares.Remove(drop.Id);
+            b.Replicator.Passkeys.Remove("alice", "an-id");
+
+            await SyncAll();
+
+            Assert.That(a.Shares.Find(token),                Is.Null);
+            Assert.That(a.Replicator.Passkeys.Of("alice"),   Is.Empty);
+
+        }
+
+        [Test]
+        public async Task WhatAnotherServerChanges_IsKeptHere_AsAnOldVersion()
+        {
+
+            a.FileSystem.Versions.KeepFor = b.FileSystem.Versions.KeepFor = TimeSpan.FromDays(30);
+
+            await Write(a, "/team/plan.txt", "one");
+            await SyncAll();
+
+            await Write(a, "/team/plan.txt", "two");
+            await SyncAll();
+
+            Assert.That((await b.View("alice").VersionsAsync(P("/team/plan.txt"))).Count, Is.EqualTo(1));
+
+            await a.View("alice").DeleteAsync(P("/team/plan.txt"), Recursive: false);
+            await SyncAll();
+
+            var thing = (await b.View("alice").TrashAsync(P("/"))).Single();
+
+            await b.View("alice").RestoreAsync(P("/"), thing.Item.Id);
+            await SyncAll();
+
+            Assert.That(await Read(a, "/team/plan.txt"), Is.EqualTo("two"), "brought back there, it is back here");
+
+        }
 
         [Test]
         public async Task Logins_TheirPasswords_AndLinks_Replicate()
