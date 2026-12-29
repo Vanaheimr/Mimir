@@ -658,15 +658,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         /// <summary>
         /// Something a client sent, fit for a log line: no line breaks or other
-        /// control characters, and not longer than a login can be.
+        /// control characters, and not longer than a login can be - or than
+        /// the given number of characters.
         /// </summary>
-        internal static String Printable(String Text)
+        internal static String Printable(String  Text,
+                                         Int32   MaxLength   = 40)
         {
 
             var printable = new String([ .. Text.Where(c => !Char.IsControl(c)) ]);
 
-            return printable.Length > 40
-                       ? printable[..40] + "..."
+            return printable.Length > MaxLength
+                       ? printable[..MaxLength] + "..."
                        : printable;
 
         }

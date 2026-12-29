@@ -175,6 +175,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         private ISshHostKey     aliceKey   = null!;
         private ISshHostKey     bobKey     = null!;
         private MimirSshServer  server     = null!;
+        private RecordingLogger log        = null!;
 
         #endregion
 
@@ -189,6 +190,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             keys       = new SshKeys(directory);
             aliceKey   = SshHostKey.GenerateEd25519();
             bobKey     = SshHostKey.GenerateEd25519();
+            log        = new RecordingLogger();
 
             accounts.Add("alice", "a long password", [ "admins" ]);
             accounts.Add("bob",   "a long password", [ "family" ]);
@@ -201,7 +203,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
                                                     Keys          = keys,
                                                     HostKey       = SshHostKey.GenerateEd25519(),
                                                     Port          = 0,
-                                                    ShellHandler  = Shell
+                                                    ShellHandler  = Shell,
+                                                    Logger        = log
                                                 });
 
         }
@@ -437,6 +440,118 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
                                                                  CancellationToken);
                 await using var sftp = await client.OpenSFTPClient(CancellationToken);
             });
+
+        }
+
+        /// <summary>
+        /// The log is shown on terminals: a command nobody runs is no way to
+        /// send one of them control characters.
+        /// </summary>
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ACommandThatIsRefused_IsLogged_WithoutItsControlCharacters(CancellationToken CancellationToken)
+        {
+
+            await using var client = await Connect("bob", bobKey, CancellationToken);
+
+            await Assert.CatchAsync<Exception>(async () => await client.Execute("\u001b]0;title\u0007\u009b2Jrm\r\n-rf /", CancellationToken));
+            await Assert.CatchAsync<Exception>(async () => await client.Execute(new String('x', 5000),                       CancellationToken));
+
+            await WaitUntil(() => log.At(LogLevel.Info).Count(line => line.StartsWith("Refused over SSH")) == 2, CancellationToken);
+
+            var refused = log.At(LogLevel.Info).Where(line => line.StartsWith("Refused over SSH")).ToArray();
+
+            Assert.Multiple(() => {
+                Assert.That(refused[0],                     Does.EndWith(": exec ']0;title2Jrm-rf /' - not served."));
+                Assert.That(refused[0].Any(Char.IsControl), Is.False);
+                Assert.That(refused[1],                     Does.EndWith("xxx...' - not served."));
+                Assert.That(refused[1].Length,              Is.LessThan(400));
+            });
+
+        }
+
+        /// <summary>
+        /// The client is told exit status 255 and nothing else: why is for
+        /// whoever runs the server.
+        /// </summary>
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task AShellThatFails_IsLogged_WithTheReason(CancellationToken CancellationToken)
+        {
+
+            await using var failing = await MimirSshServer.Start(new MimirSshServerOptions {
+                                                                     FileSystem    = server.Options.FileSystem,
+                                                                     Keys          = keys,
+                                                                     HostKey       = SshHostKey.GenerateEd25519(),
+                                                                     Port          = 0,
+                                                                     ShellHandler  = (_, _, _) => throw new InvalidOperationException("the shell\u001b[2J broke"),
+                                                                     Logger        = log
+                                                                 });
+
+            await using var client  = await SSHClient.Connect("127.0.0.1",
+                                                              IPPort.Parse(failing.Port),
+                                                              new SSHClientOptions {
+                                                                  Username       = User_Id.Parse("alice"),
+                                                                  Credentials    = [ aliceKey ],
+                                                                  VerifyHostKey  = blob => blob.AsSpan().SequenceEqual(failing.HostPublicKey.Blob)
+                                                              },
+                                                              CancellationToken);
+
+            await using var shell   = await client.OpenShell(CancellationToken: CancellationToken);
+
+            await shell.Closed.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken);
+
+            Assert.Multiple(() => {
+                Assert.That(log.At(LogLevel.Warning),  Has.One.EqualTo("The command line over SSH of 'alice' failed: InvalidOperationException: the shell[2J broke"));
+                Assert.That(failing.Sessions,          Is.Empty);
+            });
+
+        }
+
+        /// <summary>
+        /// A client that goes away is the end of a shell, and no failure of it.
+        /// </summary>
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task AShellWhoseClientGoesAway_IsNoFailure(CancellationToken CancellationToken)
+        {
+
+            var ended = new TaskCompletionSource();
+
+            await using var throwing = await MimirSshServer.Start(new MimirSshServerOptions {
+                                                                      FileSystem    = server.Options.FileSystem,
+                                                                      Keys          = keys,
+                                                                      HostKey       = SshHostKey.GenerateEd25519(),
+                                                                      Port          = 0,
+                                                                      ShellHandler  = async (_, _, ending) => {
+                                                                                          try
+                                                                                          {
+                                                                                              await Task.Delay(Timeout.Infinite, ending);
+                                                                                              return 0;
+                                                                                          }
+                                                                                          finally
+                                                                                          {
+                                                                                              ended.TrySetResult();
+                                                                                          }
+                                                                                      },
+                                                                      Logger        = log
+                                                                  });
+
+            await using (var client = await SSHClient.Connect("127.0.0.1",
+                                                              IPPort.Parse(throwing.Port),
+                                                              new SSHClientOptions {
+                                                                  Username       = User_Id.Parse("alice"),
+                                                                  Credentials    = [ aliceKey ],
+                                                                  VerifyHostKey  = blob => blob.AsSpan().SequenceEqual(throwing.HostPublicKey.Blob)
+                                                              },
+                                                              CancellationToken))
+            await using (await client.OpenShell(CancellationToken: CancellationToken))
+                await WaitUntil(() => throwing.Sessions.Count == 1, CancellationToken);
+
+            await ended.Task.WaitAsync(CancellationToken);
+            await WaitUntil(() => throwing.Sessions.Count == 0, CancellationToken);
+
+            Assert.That(log.At(LogLevel.Warning), Is.Empty);
 
         }
 

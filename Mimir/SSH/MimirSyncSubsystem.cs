@@ -279,7 +279,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             }
             catch (FormatException e)
             {
-                Logger.Log(LogLevel.Warning, $"'{peer.Login}' sent what is no message of the sync subsystem, and is cut off: {e.Message}");
+                Logger.Log(LogLevel.Warning, $"'{peer.Login}' sent what is no message of the sync subsystem, and is cut off: {MimirServer.Printable(e.Message, 200)}");
                 await Connection.Close(MessageCloseCode.ProtocolError, e.Message, CancellationToken: CancellationToken).ConfigureAwait(false);
                 return;
             }
@@ -432,7 +432,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
             {
-                Logger.Log(LogLevel.Warning, $"A request of '{Peer.Login}' over SSH failed: {e.Message}");
+                Logger.Log(LogLevel.Warning, $"A request of '{Peer.Login}' over SSH failed: {MimirServer.Printable(e.Message, 200)}");
                 await SendAsync(Peer, Failure(Id, 500, "InternalError", e.Message)).ConfigureAwait(false);
             }
             finally

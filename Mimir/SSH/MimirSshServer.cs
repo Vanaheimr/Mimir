@@ -596,6 +596,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             {
                 return await Options.ShellHandler!(session, Context, linked.Token).ConfigureAwait(false);
             }
+            catch (Exception e) when (!linked.IsCancellationRequested)
+            {
+                // The client is told exit status 255 and no more. A session that
+                // was ended, or whose client went, is no failure of the shell.
+                Options.Logger.Log(LogLevel.Warning, $"The command line over SSH of '{session.Login}' failed: {e.GetType().Name}: {MimirServer.Printable(e.Message, 200)}");
+                throw;
+            }
             finally
             {
                 sessions.TryRemove(session.Id, out _);
@@ -765,11 +772,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                     break;
 
                 case LimitExceededEvent limit:
-                    Options.Logger.Log(LogLevel.Warning, $"The SSH server refused{from}: {limit.Limit} - {limit.Detail}.");
+                    Options.Logger.Log(LogLevel.Warning, $"The SSH server refused{from}: {limit.Limit} - {MimirServer.Printable(limit.Detail, 200)}.");
                     break;
 
+                // The target is whatever the client asked for: a command, the
+                // name of a subsystem or of a kind of channel.
                 case PolicyDeniedEvent denied:
-                    Options.Logger.Log(LogLevel.Info, $"Refused over SSH{from}: {denied.PolicyType}{(denied.Target.Length > 0 ? $" '{denied.Target}'" : "")} - {denied.Reason}.");
+                    Options.Logger.Log(LogLevel.Info, $"Refused over SSH{from}: {denied.PolicyType}{(denied.Target.Length > 0 ? $" '{MimirServer.Printable(denied.Target, 200)}'" : "")} - {MimirServer.Printable(denied.Reason, 200)}.");
                     break;
 
                 default:
