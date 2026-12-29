@@ -76,7 +76,13 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private readonly Lock                                       padlock     = new();
         private readonly Dictionary<String, ReplicaEntry>           index       = new (StringComparer.Ordinal);
         private readonly Dictionary<String, HashSet<String>>        bySha256    = new (StringComparer.Ordinal);
-        private readonly SortedDictionary<Int64, String>            bySequence  = new ();
+
+        // The keys in their order, for what is below a path, and by the number
+        // of their last change, for what changed since: both are asked for all
+        // the time, and are found without looking at everything known.
+        private readonly SortedSet<String>                          sortedKeys  = new (StringComparer.Ordinal);
+        private readonly SortedSet<(Int64 Sequence, String Key)>    bySequence  = new (Comparer<(Int64 Sequence, String Key)>.Create((a, b) => a.Sequence.CompareTo(b.Sequence)));
+
         private          FileStream?                                file;
         private          Int64                                      last;
         private          Int64                                      lines;
@@ -198,7 +204,32 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (lines > 2 * index.Count + 1000)
                 Rewrite();
 
+            var cutShort = EndsWithinALine(journal);
+
             file = PrivateFiles.Create(journal, FileMode.Append, FileShare.Read);
+
+            // The next change on a line of its own: behind the rest of the one
+            // that was cut short it would be lost as well, at the next start,
+            // and its number given to another change.
+            if (cutShort)
+            {
+                file.WriteByte((Byte) '\n');
+                file.Flush(flushToDisk: true);
+            }
+
+        }
+
+        private static Boolean EndsWithinALine(String Journal)
+        {
+
+            using var stream = File.OpenRead(Journal);
+
+            if (stream.Length == 0)
+                return false;
+
+            stream.Seek(-1, SeekOrigin.End);
+
+            return stream.ReadByte() != '\n';
 
         }
 
@@ -240,11 +271,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (!prefix.EndsWith('/'))
                 prefix += "/";
 
+            // '0' comes right after '/': up to there, everything begins with the
+            // prefix - but for the thing of that very name.
+            var end = prefix[..^1] + "0";
+
+            ReplicaEntry[] below;
+
             lock (padlock)
-                return [ .. index.Where (pair  => pair.Key.StartsWith(prefix, StringComparison.Ordinal)).
-                                  Select(pair  => pair.Value).
-                                  OrderByDescending(entry => entry.Path.Segments.Count).
-                                  ThenBy(entry => entry.Path.ToString(), StringComparer.Ordinal) ];
+                below = [ .. sortedKeys.GetViewBetween(prefix, end).
+                                        Where (key => key.StartsWith(prefix, StringComparison.Ordinal)).
+                                        Select(key => index[key]) ];
+
+            return [ .. below.OrderByDescending(entry => entry.Path.Segments.Count).
+                              ThenBy(entry => entry.Path.ToString(), StringComparer.Ordinal) ];
 
         }
 
@@ -343,9 +382,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             lock (padlock)
             {
 
-                var changed = bySequence.SkipWhile(pair => pair.Key <= After).
+                // From After on, not from the number after it: there is none
+                // after the greatest one a client can send.
+                var changed = bySequence.GetViewBetween((After, ""), (Int64.MaxValue, "")).
+                                         SkipWhile(change => change.Sequence <= After).
                                          Take(Max + 1).
-                                         Select(pair => index[pair.Value]).
+                                         Select(change => index[change.Key]).
                                          ToList();
 
                 More = changed.Count > Max;
@@ -389,7 +431,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             if (index.TryGetValue(key, out var before))
             {
 
-                bySequence.Remove(before.Sequence);
+                bySequence.Remove((before.Sequence, key));
 
                 if (before.State.Sha256 is String old && bySha256.TryGetValue(old, out var had))
                 {
@@ -400,8 +442,17 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             }
 
+            else
+                sortedKeys.Add(key);
+
             index[key] = Entry;
-            bySequence[Entry.Sequence] = key;
+
+            // A number twice is in no journal of ours: the later line counts.
+            if (!bySequence.Add((Entry.Sequence, key)))
+            {
+                bySequence.Remove((Entry.Sequence, key));
+                bySequence.Add   ((Entry.Sequence, key));
+            }
 
             if (Entry.State is { Kind: ReplicaKind.File, Deleted: false, Sha256: String sha256 })
             {
@@ -436,7 +487,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             using (var stream = PrivateFiles.Create(temporary, FileMode.CreateNew))
             {
 
-                foreach (var key in bySequence.Values)
+                foreach (var (_, key) in bySequence)
                     stream.Write(Serialize(index[key]));
 
                 stream.Flush(flushToDisk: true);
