@@ -216,6 +216,160 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         #endregion
 
+        #region ForgetRemoved_TakesWhatWasRemovedLongAgo_AndNothingElse()
+
+        [Test]
+        public void ForgetRemoved_TakesWhatWasRemovedLongAgo_AndNothingElse()
+        {
+
+            var clock = new TestClock();
+
+            using var log = new ReplicationLog(null, Clock: clock);
+
+            Append(log, "home/alice", "/there.txt");
+            Append(log, "home/alice", "/gone.txt",       Deleted: true);
+            Append(log, "home/alice", "/not-told.txt",   Deleted: true);
+            log.AppendLocal("config", P("/accounts/eve"), sequence => new ReplicaState(VersionVector.Empty.With(log.NodeId, sequence), ReplicaKind.Document, true, 0, 1, null, null, log.NodeId));
+
+            clock.Now += TimeSpan.FromDays(300);
+            Append(log, "home/alice", "/just-gone.txt",  Deleted: true);
+
+            clock.Now += TimeSpan.FromDays(100);
+
+            // The peers have everything up to /gone.txt.
+            Assert.That(log.ForgetRemoved(2, clock.Now - TimeSpan.FromDays(365)), Is.EqualTo((1, 1, 3L)));
+
+            Assert.Multiple(() => {
+                Assert.That(log.Find("home/alice", P("/gone.txt")),      Is.Null);
+                Assert.That(log.Find("home/alice", P("/there.txt")),     Is.Not.Null, "it is there");
+                Assert.That(log.Find("home/alice", P("/not-told.txt")),  Is.Not.Null, "a peer does not know yet");
+                Assert.That(log.Find("home/alice", P("/just-gone.txt")), Is.Not.Null, "100 days ago only");
+                Assert.That(log.Find("config",     P("/accounts/eve")),  Is.Not.Null, "a login that was removed stays removed");
+            });
+
+            Assert.That(log.Since(0, 10, out _).Select(entry => entry.Sequence),                                Is.EqualTo(new Int64[] { 1, 3, 4, 5 }));
+            Assert.That(log.Below("home/alice", VirtualPath.Root).Select(entry => entry.Path.ToString()), Is.EqualTo(new[] { "/just-gone.txt", "/not-told.txt", "/there.txt" }));
+
+        }
+
+        #endregion
+
+        #region ForgetRemoved_KeepsTheLastChange_SoThatNoNumberIsGivenTwice()
+
+        [Test]
+        public void ForgetRemoved_KeepsTheLastChange_SoThatNoNumberIsGivenTwice()
+        {
+
+            var directory  = Path.Combine(Path.GetTempPath(), "mimir-log-tests", Guid.NewGuid().ToString("N"));
+            var clock      = new TestClock();
+
+            try
+            {
+
+                using (var log = new ReplicationLog(directory, Clock: clock))
+                {
+
+                    Append(log, "home/alice", "/a.txt", Deleted: true);
+                    Append(log, "home/alice", "/b.txt", Deleted: true);
+
+                    clock.Now += TimeSpan.FromDays(400);
+
+                    Assert.That(log.ForgetRemoved(Int64.MaxValue, clock.Now - TimeSpan.FromDays(365)), Is.EqualTo((1, 0, 0L)));
+
+                    // And the journal, written anew, is gone on with.
+                    Append(log, "home/alice", "/c.txt");
+
+                }
+
+                Assert.That(File.ReadAllText(Path.Combine(directory, "journal.jsonl")), Does.Not.Contain("/a.txt"));
+
+                using (var log = new ReplicationLog(directory, Clock: clock))
+                {
+
+                    Assert.That(log.Since(0, 10, out _).Select(entry => (entry.Sequence, entry.Path.ToString())),
+                                Is.EqualTo(new[] { (2L, "/b.txt"), (3L, "/c.txt") }));
+
+                    Assert.That(log.ForgetRemoved(Int64.MaxValue, clock.Now - TimeSpan.FromDays(365)), Is.EqualTo((1, 0, 0L)), "it is not the last any more");
+                    Assert.That(Append(log, "home/alice", "/d.txt").Sequence, Is.EqualTo(4));
+
+                }
+
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                    Directory.Delete(directory, recursive: true);
+            }
+
+        }
+
+        #endregion
+
+        #region ForgetRemoved_CountsFromWhenThisServerLearnedOfIt()
+
+        /// <summary>
+        /// A removal that came late - this server was off - is news to its sync
+        /// clients, however long ago it was made; and one of a server whose
+        /// clock was wrong as well.
+        /// </summary>
+        [Test]
+        public void ForgetRemoved_CountsFromWhenThisServerLearnedOfIt()
+        {
+
+            var directory  = Path.Combine(Path.GetTempPath(), "mimir-log-tests", Guid.NewGuid().ToString("N"));
+            var journal    = Path.Combine(directory, "journal.jsonl");
+            var clock      = new TestClock();
+            var year       = TimeSpan.FromDays(365);
+
+            try
+            {
+
+                using (var log = new ReplicationLog(directory, Clock: clock))
+                {
+
+                    // Removed in the year 1, by what its state says.
+                    var entry = Append(log, "home/alice", "/a.txt", Deleted: true);
+                    Append(log, "home/alice", "/b.txt");
+
+                    using var buffer = new MemoryStream();
+                    using (var writer = new System.Text.Json.Utf8JsonWriter(buffer))
+                        ReplicationLog.Write(writer, entry);
+
+                    Assert.That(System.Text.Encoding.UTF8.GetString(buffer.ToArray()), Does.Not.Contain("recorded"), "no business of the peers");
+
+                }
+
+                clock.Now += TimeSpan.FromDays(364);
+
+                using (var log = new ReplicationLog(directory, Clock: clock))
+                    Assert.That(log.ForgetRemoved(Int64.MaxValue, clock.Now - year), Is.EqualTo((0, 0, 0L)));
+
+                // As a version before this one wrote it.
+                var lines = File.ReadAllLines(journal);
+                Assert.That(lines[0], Does.Contain("\"recorded\":"));
+                File.WriteAllLines(journal, lines.Select(line => System.Text.RegularExpressions.Regex.Replace(line, ",\"recorded\":[0-9]+", "")));
+
+                using (var log = new ReplicationLog(directory, Clock: clock))
+                {
+
+                    Assert.That(log.ForgetRemoved(Int64.MaxValue, clock.Now - year), Is.EqualTo((0, 0, 0L)), "not before the journal is as old as that");
+
+                    clock.Now += TimeSpan.FromDays(2);
+                    Assert.That(log.ForgetRemoved(Int64.MaxValue, clock.Now - year), Is.EqualTo((1, 0, 0L)));
+
+                }
+
+            }
+            finally
+            {
+                if (Directory.Exists(directory))
+                    Directory.Delete(directory, recursive: true);
+            }
+
+        }
+
+        #endregion
+
         #region AFewOfMany_AreFoundWithoutALookAtAllOfThem()
 
         /// <summary>

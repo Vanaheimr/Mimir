@@ -361,6 +361,24 @@ server without peers. A peer is trusted with everything: it may change every
 file and every login. Plain `http://` sends the secret and every file in the
 clear.
 
+**What was removed** is remembered as removed, or a server or a sync client
+that still has it would bring it back. After a year (`KeepRemovals`; null
+for ever) a server forgets the files and directories among it, once a day,
+as soon as every peer has asked for the changes after that one, and it has
+got everything of the peer since. The year counts from when this server
+learned of the removal. Logins, keys and links that were removed are never
+forgotten: an old copy of the configuration would bring back a login somebody
+was locked out with. What that means:
+
+- A sync client that was away for longer than that keeps what was removed
+  meanwhile, and does not send it up again unless it is changed there.
+- A server put back from a backup older than that brings back what was
+  removed since. Set it up anew instead: it gets everything of the others.
+- A peer that is gone for good keeps the others from forgetting anything: the
+  log says so, and removing the peer ends it.
+- Servers of a version before this one forget nothing, and do no harm to
+  those that do.
+
 **Ids.** `replication/node.json` holds the server's id, made up at its first
 start. A copy of the configuration directory on another machine would make two
 servers one: remove `node.json` there, or the whole `replication/`, for a new

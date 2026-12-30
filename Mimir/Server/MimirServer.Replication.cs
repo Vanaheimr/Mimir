@@ -111,6 +111,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                              ? TimeSpan.FromSeconds(Math.Min(seconds, MaxReplicationWait.TotalSeconds))
                              : TimeSpan.Zero;
 
+            Replicator.Acknowledge(Peer, since);
+
             if (wait > TimeSpan.Zero && Replicator.Log.Last <= since)
             {
 

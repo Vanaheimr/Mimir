@@ -107,6 +107,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                    VirtualPath?           From      = null,
                                    VirtualPath?           Document  = null,
                                    Boolean                Scan      = false,
+                                   Boolean                Forget    = false,
                                    TaskCompletionSource?  Done      = null);
 
         private sealed record Cursor(String? Node, Int64 Sequence);
@@ -127,6 +128,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             public          String?                  LastError;
             public          Int64                    Applied;
             public          Int64                    Conflicts;
+
+            /// <summary>Up to which change of this server the peer has everything: what it asked for the changes after.</summary>
+            public          Int64                    Acknowledged;
+
+            /// <summary>The same, when this server began to ask the peer for its changes - and then got all of them.</summary>
+            public          Int64                    Settled;
         }
 
         private enum Outcome
@@ -191,6 +198,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private          Task?                          worker;
         private          Task?                          scanner;
         private          Boolean                        background;
+        private          DateTimeOffset                 nextForget  = DateTimeOffset.MinValue;
+        private          String                         waitingFor  = "";
 
         private readonly Action<JournalEntry>           onRecorded;
         private readonly Action<String>                 onAccount;
@@ -247,6 +256,19 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// How many changes are asked for at once.
         /// </summary>
         public Int32           BatchSize      { get; init; } = 500;
+
+        /// <summary>
+        /// How long this server remembers that a file or directory was removed,
+        /// at least; null for ever. A sync client that was away for longer
+        /// keeps what was removed meanwhile, and a server put back from a
+        /// backup older than that brings it back.
+        /// </summary>
+        public TimeSpan?       KeepRemovals   { get; init; } = TimeSpan.FromDays(365);
+
+        /// <summary>
+        /// How often what was removed longer ago than that is forgotten.
+        /// </summary>
+        public TimeSpan        ForgetInterval { get; init; } = TimeSpan.FromDays(1);
 
         #endregion
 
@@ -446,6 +468,63 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         #endregion
 
+        #region ForgetRemoved() / Acknowledge(Peer, Since)
+
+        /// <summary>
+        /// Forget what was removed longer ago than <see cref="KeepRemovals"/>,
+        /// where every peer knows it to be removed: how many files and
+        /// directories were forgotten, how many are not yet for the sake of a
+        /// peer, and which peers that are.
+        /// </summary>
+        /// <remarks>
+        /// A peer knows it once it asked for the changes after it. That is not
+        /// enough: what the peer said before that may still be on its way to
+        /// be applied here, with the file as it was. So this server has to have
+        /// got everything of the peer since as well.
+        /// </remarks>
+        public (Int32 Forgotten, Int32 Waiting, IReadOnlyList<String> Peers) ForgetRemoved()
+        {
+
+            if (KeepRemovals is not TimeSpan keep)
+                return (0, 0, []);
+
+            var upTo = new List<(String Peer, Int64 Sequence)>();
+
+            lock (padlock)
+                foreach (var peer in Peers.All)
+                    upTo.Add((peer.Name,
+                              loops.TryGetValue(peer.Name, out var loop) && loop.Peer == peer
+                                  ? Math.Min(Interlocked.Read(ref loop.Acknowledged), Interlocked.Read(ref loop.Settled))
+                                  : 0));
+
+            var (forgotten, waiting, lastWaiting) = Log.ForgetRemoved(upTo.Count > 0 ? upTo.Min(peer => peer.Sequence) : Int64.MaxValue,
+                                                                      clock.GetUtcNow() - keep);
+
+            return (forgotten,
+                    waiting,
+                    [ .. upTo.Where(peer => peer.Sequence < lastWaiting).Select(peer => peer.Peer) ]);
+
+        }
+
+        /// <summary>
+        /// The peer asks for what changed after the given number: it has
+        /// everything up to it. The last one counts, not the greatest: a peer
+        /// put back from a backup asks for less than before.
+        /// </summary>
+        internal void Acknowledge(ReplicationPeer  Peer,
+                                  Int64            Since)
+        {
+
+            if (Peers.Find(Peer.Name) != Peer)
+                return;
+
+            // More than there is was counted by a journal that is lost.
+            Interlocked.Exchange(ref LoopOf(Peer).Acknowledged, Since <= Log.Last ? Since : 0);
+
+        }
+
+        #endregion
+
         #region Status()
 
         /// <summary>
@@ -600,6 +679,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                             }
                         }
 
+                        else if (item.Forget)
+                            ForgetNowAndThen();
+
                         else if (item.Document is VirtualPath document)
                             await ReconcileDocumentAsync(document, CancellationToken).ConfigureAwait(false);
 
@@ -641,12 +723,47 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             {
                 while (!CancellationToken.IsCancellationRequested)
                 {
+
                     work.Writer.TryWrite(new Work(Scan: true));
                     await Task.Delay(ScanInterval, clock, CancellationToken).ConfigureAwait(false);
+
+                    // Not right at the start: no peer has asked for anything then.
+                    work.Writer.TryWrite(new Work(Forget: true));
+
                 }
             }
             catch (OperationCanceledException)
             { }
+
+        }
+
+        /// <summary>
+        /// What was removed long ago forgotten, once every <see cref="ForgetInterval"/> -
+        /// and where a peer is in the way of that, tried again after the next
+        /// scan, and said once: it may be gone for good.
+        /// </summary>
+        private void ForgetNowAndThen()
+        {
+
+            var now = clock.GetUtcNow();
+
+            if (now < nextForget)
+                return;
+
+            var (forgotten, waiting, peers) = ForgetRemoved();
+
+            if (forgotten > 0)
+                logger.Log(LogLevel.Info, $"Replication: {forgotten} file(s) and directories removed more than {KeepRemovals!.Value.TotalDays:0.#} days ago are forgotten.");
+
+            if (waiting == 0)
+                nextForget = now + ForgetInterval;
+
+            var names = String.Join(", ", peers);
+
+            if (names != waitingFor && names.Length > 0)
+                logger.Log(LogLevel.Info, $"Replication: {waiting} file(s) and directories removed long ago are remembered for {names}, which did not ask for these changes yet. A server that is gone for good is to be removed as a peer.");
+
+            waitingFor = names;
 
         }
 
@@ -1274,6 +1391,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             #endregion
 
+            #region The file, with the same bytes: only its time may be another
+
+            // Removed and put back there, or what won a conflict the peer has
+            // settled already. Its content was not fetched: it is here.
+            if (stat is { IsDirectory: false } && Local is { Kind: ReplicaKind.File, Deleted: false } && Remote.SameContent(Local))
+            {
+
+                if (stat.LastModified.UtcTicks != Remote.Modified)
+                {
+                    var touched = await storage.SetLastModifiedAsync(Path, new DateTimeOffset(Remote.Modified, TimeSpan.Zero), CancellationToken).ConfigureAwait(false);
+                    fileSystem.Hashes.Remember(storage, Path, touched, Remote.Sha256);
+                    fileSystem.Journal.Record(ChangeKind.Changed, null, storage, Path, Entry: touched, Sha256: Remote.Sha256);
+                }
+
+                return true;
+
+            }
+
+            #endregion
+
             #region A file
 
             if (Content is null)
@@ -1593,6 +1730,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             var peer    = Loop.Peer;
             var cursor  = CursorOf(peer.Name);
+            var known   = Interlocked.Read(ref Loop.Acknowledged);
             var query   = $"api/v1/replication/log?since={cursor.Sequence}&max={BatchSize}" + (Wait ? $"&wait={(Int32) PollWait.TotalSeconds}" : "");
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
@@ -1692,6 +1830,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 Loop.LastContact  = clock.GetUtcNow();
                 Loop.Behind       = Math.Max(0, last - cursor.Sequence);
+
+                if (!more)
+                    Interlocked.Exchange(ref Loop.Settled, known);
 
                 return more;
 

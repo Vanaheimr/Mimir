@@ -35,10 +35,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// <param name="Root">What it belongs to: "home/alice", "mount/team", "config".</param>
     /// <param name="Path">Where it is in there.</param>
     /// <param name="State">Its state.</param>
+    /// <param name="Recorded">For a removal: when this server learned of it, in ticks of UTC; 0 where that was not noted. Its own business, and not told to the peers.</param>
     public sealed record ReplicaEntry(Int64         Sequence,
                                       String        Root,
                                       VirtualPath   Path,
-                                      ReplicaState  State);
+                                      ReplicaState  State,
+                                      Int64         Recorded = 0);
 
 
     /// <summary>
@@ -54,6 +56,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
     /// when the file is written anew, now and then. Other servers ask for the
     /// lines after the number they had last, and get the state of everything
     /// that changed since.
+    /// </para>
+    /// <para>
+    /// What was removed is known as removed, so that a server or a client that
+    /// still has it does not bring it back - until <see cref="ForgetRemoved"/>
+    /// is told that nobody needs to know any more.
     /// </para>
     /// <para>
     /// The directory also holds the server's id - made up at the first start.
@@ -83,6 +90,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         private readonly SortedSet<String>                          sortedKeys  = new (StringComparer.Ordinal);
         private readonly SortedSet<(Int64 Sequence, String Key)>    bySequence  = new (Comparer<(Int64 Sequence, String Key)>.Create((a, b) => a.Sequence.CompareTo(b.Sequence)));
 
+        private readonly TimeProvider                               clock;
         private          FileStream?                                file;
         private          Int64                                      last;
         private          Int64                                      lines;
@@ -150,14 +158,18 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// </summary>
         /// <param name="Directory">Where it is kept; null to keep it in memory only, as the tests do.</param>
         /// <param name="NodeId">The id to use for a journal in memory.</param>
-        public ReplicationLog(String?  Directory,
-                              String?  NodeId   = null)
+        /// <param name="Clock">The clock; the system's, unless a test has another.</param>
+        public ReplicationLog(String?        Directory,
+                              String?        NodeId   = null,
+                              TimeProvider?  Clock    = null)
         {
+
+            this.clock = Clock ?? TimeProvider.System;
 
             if (Directory is null)
             {
                 this.NodeId   = NodeId ?? NewId();
-                this.Founded  = DateTimeOffset.UtcNow;
+                this.Founded  = clock.GetUtcNow();
                 return;
             }
 
@@ -181,7 +193,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             else
             {
                 this.NodeId   = NodeId ?? NewId();
-                this.Founded  = DateTimeOffset.UtcNow;
+                this.Founded  = clock.GetUtcNow();
                 JsonFile.Write(nodeFile, new NodeFile(this.NodeId, this.Founded));
                 PrivateFiles.Write(journal, []);
             }
@@ -335,7 +347,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             lock (padlock)
             {
 
-                entry = new ReplicaEntry(last + 1, Root, Path, Make(last + 1));
+                var state = Make(last + 1);
+
+                entry = new ReplicaEntry(last + 1, Root, Path, state, state.Deleted ? clock.GetUtcNow().UtcTicks : 0);
 
                 if (file is not null)
                 {
@@ -349,11 +363,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                 Index(entry);
 
                 if (file is not null && lines > 2 * index.Count + 1000)
-                {
-                    file.Dispose();
                     Rewrite();
-                    file = PrivateFiles.Create(System.IO.Path.Combine(Directory!, "journal.jsonl"), FileMode.Append, FileShare.Read);
-                }
 
                 woken  = next;
                 next   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -366,6 +376,90 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             return entry;
 
         }
+
+        #endregion
+
+        #region ForgetRemoved(UpTo, Before)
+
+        /// <summary>
+        /// Forget the files and directories removed before the given time -
+        /// those the peers know to be removed as well.
+        /// </summary>
+        /// <remarks>
+        /// Kept, however old, are the logins, keys and links that were removed:
+        /// an old copy of the configuration would bring back a login somebody
+        /// was locked out with. And the last change, whatever it is: its number
+        /// tells after a restart where to count on, and one given out twice
+        /// would be passed over by the peers.
+        /// </remarks>
+        /// <param name="UpTo">The number of the last change every peer has.</param>
+        /// <param name="Before">Only what this server knows to be removed since before then.</param>
+        /// <returns>How many were forgotten, how many are old enough, but not known to every peer, and the number of the last of those.</returns>
+        public (Int32 Forgotten, Int32 Waiting, Int64 LastWaiting) ForgetRemoved(Int64           UpTo,
+                                                                                 DateTimeOffset  Before)
+        {
+
+            lock (padlock)
+            {
+
+                var due          = new List<(Int64 Sequence, String Key)>();
+                var waiting      = 0;
+                var lastWaiting  = 0L;
+
+                foreach (var change in bySequence)
+                {
+
+                    if (change.Sequence == last)
+                        continue;
+
+                    var entry = index[change.Key];
+
+                    if (!entry.State.Deleted                       ||
+                         entry.State.Kind == ReplicaKind.Document  ||
+                         entry.Root       == Replicator.ConfigRoot ||
+                         KnownSince(entry) >= Before.UtcTicks)
+                        continue;
+
+                    if (change.Sequence <= UpTo)
+                        due.Add(change);
+                    else
+                    {
+                        waiting++;
+                        lastWaiting = change.Sequence;
+                    }
+
+                }
+
+                foreach (var change in due)
+                {
+                    index.     Remove(change.Key);
+                    sortedKeys.Remove(change.Key);
+                    bySequence.Remove(change);
+                }
+
+                // Out of the file as well, where that is worth writing all of
+                // it. Until then it may come back with a restart, and is
+                // forgotten once more: nobody is harmed by that.
+                if (due.Count > 0 && file is not null && (lines - index.Count) * 10 > lines)
+                    Rewrite();
+
+                return (due.Count, waiting, lastWaiting);
+
+            }
+
+        }
+
+        /// <summary>
+        /// Since when this server knows of the removal. Where that was not
+        /// noted - by a version before this one - the time of the removal, but
+        /// not from before there was a journal here: from another server then,
+        /// whose clock may have been wrong.
+        /// </summary>
+        private Int64 KnownSince(ReplicaEntry Entry)
+
+            => Entry.Recorded != 0
+                   ? Entry.Recorded
+                   : Math.Max(Entry.State.Modified, Founded.UtcTicks);
 
         #endregion
 
@@ -474,6 +568,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
         /// <summary>
         /// The journal written anew, with the last line of everything only.
+        /// Where that fails - a full disk - the one there is stays in use.
         /// </summary>
         private void Rewrite()
         {
@@ -494,9 +589,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             }
 
-            File.Move(temporary, journal, overwrite: true);
+            // One that is open cannot be replaced on every system.
+            var open = file is not null;
 
-            lines = index.Count;
+            file?.Dispose();
+
+            try
+            {
+                File.Move(temporary, journal, overwrite: true);
+                lines = index.Count;
+            }
+            finally
+            {
+                if (open)
+                    file = PrivateFiles.Create(journal, FileMode.Append, FileShare.Read);
+            }
 
         }
 
@@ -513,7 +620,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             using var buffer = new MemoryStream();
 
             using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Encoder = JsonFile.Options.Encoder }))
-                Write(writer, Entry);
+                Write(writer, Entry, Entry.Recorded);
 
             buffer.WriteByte((Byte) '\n');
 
@@ -522,10 +629,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         }
 
         /// <summary>
-        /// The entry as JSON - in the journal, and as the replication API sends it.
+        /// The entry as JSON - in the journal, and as the replication API sends it:
+        /// there without when this server learned of a removal.
         /// </summary>
         public static void Write(Utf8JsonWriter  Writer,
-                                 ReplicaEntry    Entry)
+                                 ReplicaEntry    Entry,
+                                 Int64           Recorded = 0)
         {
 
             var state = Entry.State;
@@ -560,6 +669,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             if (state.Founded != 0)
                 Writer.WriteNumber("founded", state.Founded);
+
+            if (Recorded != 0)
+                Writer.WriteNumber("recorded", Recorded);
 
             Writer.WriteEndObject();
 
@@ -629,6 +741,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             var sha256   = Json.TryGetProperty("sha256",   out var h) ? h.GetString() : null;
             var document = Json.TryGetProperty("document", out var c) ? c.GetString() : null;
             var founded  = Json.TryGetProperty("founded",  out var f) && f.TryGetInt64(out var born) ? born : 0;
+            var recorded = Json.TryGetProperty("recorded", out var r) && r.TryGetInt64(out var since) ? since : 0;
 
             if (sha256 is not null && (sha256.Length != 64 || !sha256.All(Char.IsAsciiHexDigitLower)))
                 return false;
@@ -639,7 +752,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             Entry = new ReplicaEntry(sequence,
                                      rootText,
                                      virtualPath,
-                                     new ReplicaState(VersionVector.Of(counters), replicaKind.Value, deleted, length, ticks, sha256, document, originText, founded));
+                                     new ReplicaState(VersionVector.Of(counters), replicaKind.Value, deleted, length, ticks, sha256, document, originText, founded),
+                                     recorded);
 
             return true;
 

@@ -71,7 +71,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             public static async Task<Node> Start(String            Name,
                                                  String            Base,
                                                  Boolean           TeamMount  = true,
-                                                 Action<Accounts>? Seed       = null)
+                                                 Action<Accounts>? Seed       = null,
+                                                 TimeProvider?     Clock      = null)
             {
 
                 var root      = Path.Combine(Base, Name);
@@ -91,11 +92,12 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
                 var sshKeys    = new SshKeys(Path.Combine(root, "ssh"));
                 var shares     = new Shares(null);
-                var log        = new ReplicationLog(Path.Combine(root, "replication"));
+                var log        = new ReplicationLog(Path.Combine(root, "replication"), Clock: Clock);
                 var peers      = new Peers(null);
-                var replicator = new Replicator(fileSystem, sshKeys, shares, log, peers, Totp: new TotpSecrets(Path.Combine(root, "totp")), Passkeys: new Passkeys(Path.Combine(root, "passkeys"))) {
+                var replicator = new Replicator(fileSystem, sshKeys, shares, log, peers, Clock: Clock, Totp: new TotpSecrets(Path.Combine(root, "totp")), Passkeys: new Passkeys(Path.Combine(root, "passkeys"))) {
                                      PollWait  = TimeSpan.FromSeconds(5),
-                                     RetryMin  = TimeSpan.FromMilliseconds(200)
+                                     RetryMin  = TimeSpan.FromMilliseconds(200),
+                                     ScanInterval = TimeSpan.FromSeconds(1)
                                  };
 
                 var server     = await MimirServer.Start(new MimirServerOptions {
@@ -135,6 +137,21 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         #region Set-up
 
+        /// <summary>
+        /// The clock of all servers: the system's, set forward.
+        /// </summary>
+        private sealed class AheadClock : TimeProvider
+        {
+
+            public TimeSpan Ahead { get; set; }
+
+            public override DateTimeOffset GetUtcNow()
+                => base.GetUtcNow() + Ahead;
+
+        }
+
+        private AheadClock clock = null!;
+
         private const String Secret = "a-secret-the-two-servers-share-0123456789";
 
         private String  root  = null!;
@@ -147,8 +164,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
             root  = Path.Combine(Path.GetTempPath(), "mimir-replication-tests", Guid.NewGuid().ToString("N"));
 
-            a     = await Node.Start("a", root, Seed: accounts => accounts.Add("alice", "alices-password", [ "family" ]));
-            b     = await Node.Start("b", root);
+            clock = new AheadClock();
+            a     = await Node.Start("a", root, Seed: accounts => accounts.Add("alice", "alices-password", [ "family" ]), Clock: clock);
+            b     = await Node.Start("b", root, Clock: clock);
 
             Pair(a, b);
 
@@ -711,6 +729,248 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
                 await Task.Delay(100);
 
             Assert.That(await Read(b, "/home/live.txt"), Is.EqualTo("here in a moment"));
+
+        }
+
+        #endregion
+
+
+        #region A later change with the same content
+
+        /// <summary>
+        /// Removed and put back while the other server did not look: it gets a
+        /// later version of the very bytes it has.
+        /// </summary>
+        [Test]
+        public async Task RemovedAndPutBack_TheOtherGoesOn()
+        {
+
+            var time = new DateTimeOffset(2026, 12, 1, 9, 30, 0, TimeSpan.Zero);
+
+            await Write(a, "/home/back.txt", "the same");
+            await SyncAll();
+
+            await a.View("alice").DeleteAsync(P("/home/back.txt"), Recursive: false);
+            await a.Replicator.SettleAsync();
+            await Write(a, "/home/back.txt",  "the same", time);
+            await Write(a, "/home/after.txt", "after it");
+            await SyncAll();
+
+            Assert.That(await Read(b, "/home/back.txt"),   Is.EqualTo("the same"));
+            Assert.That(await Read(b, "/home/after.txt"),  Is.EqualTo("after it"), "what came after it arrives as well");
+            Assert.That((await b.View("alice").StatAsync(P("/home/back.txt"))).LastModified, Is.EqualTo(time), "with the time of the change, and so the same ETag");
+            Assert.That(await b.Replicator.SyncAsync(),    Is.EqualTo(0));
+
+        }
+
+        /// <summary>
+        /// A conflict that the other server has settled already: what won is
+        /// what is here, with a version that knows both changes.
+        /// </summary>
+        [Test]
+        public async Task AConflict_SettledThere_ForTheChangeMadeHere_GoesOn()
+        {
+
+            await Write(a, "/home/both.txt", "before");
+            await SyncAll();
+
+            await Write(b, "/home/both.txt", "of b", new DateTimeOffset(2026, 12, 1, 9, 0, 0, TimeSpan.Zero));
+            await Write(a, "/home/both.txt", "of a", new DateTimeOffset(2026, 12, 2, 9, 0, 0, TimeSpan.Zero));
+            await SyncAll();
+            await Write(b, "/home/after.txt", "after it");
+            await SyncAll();
+
+            foreach (var node in new[] { a, b })
+            {
+                Assert.That(await Read(node, "/home/both.txt"),    Is.EqualTo("of a"),      node.Name);
+                Assert.That(await Read(node, "/home/after.txt"),   Is.EqualTo("after it"),  node.Name);
+                Assert.That((await Names(node, "/home")).Count(name => name.StartsWith("both.sync-conflict-", StringComparison.Ordinal)), Is.EqualTo(1), node.Name);
+            }
+
+        }
+
+        #endregion
+
+        #region What was removed long ago
+
+        private static Boolean Remembers(Node Node, String Path)
+            => Node.Log.Find("mount/team", P(Path)) is not null;
+
+        /// <summary>
+        /// /team/old.txt was on every server, and is removed, and something
+        /// came after that: it is not the last change of any.
+        /// </summary>
+        private async Task RemoveOldTxt()
+        {
+
+            await Write(a, "/team/old.txt", "of old");
+            await SyncAll();
+            Assert.That(await Read(b, "/team/old.txt"), Is.EqualTo("of old"));
+
+            await a.View("alice").DeleteAsync(P("/team/old.txt"), Recursive: false);
+            await Write(a, "/team/after.txt", "after it");
+
+        }
+
+        [Test]
+        public async Task ARemoval_IsForgotten_AYearLater_OnceThePeerKnowsIt()
+        {
+
+            await RemoveOldTxt();
+            await a.Replicator.SettleAsync();
+
+            clock.Ahead = TimeSpan.FromDays(366);
+
+            var (forgotten, waiting, peers) = a.Replicator.ForgetRemoved();
+
+            Assert.That(forgotten,                   Is.EqualTo(0), "b does not know yet");
+            Assert.That(waiting,                     Is.EqualTo(1));
+            Assert.That(peers,                       Is.EqualTo(new[] { "b" }));
+
+            await SyncAll();
+            await SyncAll();
+
+            Assert.That(await Read(b, "/team/old.txt"),          Is.Null);
+            Assert.That(a.Replicator.ForgetRemoved().Forgotten,  Is.EqualTo(1));
+            Assert.That(Remembers(a, "/old.txt"),                Is.False);
+
+            // b learned of it a moment ago, and tells its own clients for a year.
+            Assert.That(b.Replicator.ForgetRemoved().Forgotten,  Is.EqualTo(0));
+            clock.Ahead = TimeSpan.FromDays(2 * 366);
+            Assert.That(b.Replicator.ForgetRemoved().Forgotten,  Is.EqualTo(1));
+
+            // It does not come back, whatever is asked for once more ...
+            b.Mounts.Add(P("/more"), Path.Combine(b.Root, "team2"), null, [ new MountGrant("*", Access.Write) ]);
+            await SyncAll();
+            await SyncAll();
+
+            Assert.That(await Read(a, "/team/old.txt"),    Is.Null);
+            Assert.That(await Read(b, "/team/old.txt"),    Is.Null);
+            Assert.That(await Read(b, "/team/after.txt"),  Is.EqualTo("after it"));
+
+            // ... and its name can be used again.
+            await Write(b, "/team/old.txt", "a new one");
+            await SyncAll();
+
+            Assert.That(await Read(a, "/team/old.txt"),    Is.EqualTo("a new one"));
+            Assert.That(await Names(a, "/team"),           Is.EqualTo(new[] { "after.txt", "old.txt" }), "no conflict copy");
+
+        }
+
+        [Test]
+        public async Task AName_UsedAgain_WhereOneServerForgotTheRemoval_AndTheOtherNot()
+        {
+
+            await RemoveOldTxt();
+            await SyncAll();
+            await SyncAll();
+
+            clock.Ahead = TimeSpan.FromDays(366);
+
+            Assert.That(b.Replicator.ForgetRemoved().Forgotten,  Is.EqualTo(1));
+            Assert.That(Remembers(a, "/old.txt"),                Is.True);
+
+            await Write(b, "/team/old.txt", "a new one");
+            await SyncAll();
+            await SyncAll();
+
+            foreach (var node in new[] { a, b })
+            {
+                Assert.That(await Read (node, "/team/old.txt"),  Is.EqualTo("a new one"), node.Name);
+                Assert.That(await Names(node, "/team"),          Is.EqualTo(new[] { "after.txt", "old.txt" }), node.Name);
+            }
+
+        }
+
+        /// <summary>
+        /// b knows of the removal, but a has not asked b since: what b said
+        /// before - the file as it was - may still be on its way.
+        /// </summary>
+        [Test]
+        public async Task ARemoval_IsNotForgotten_BeforeThePeerWasAskedOnceMore()
+        {
+
+            await RemoveOldTxt();
+            await a.Replicator.SettleAsync();
+
+            await b.Replicator.SyncAsync();
+            await b.Replicator.SyncAsync();
+
+            Assert.That(await Read(b, "/team/old.txt"),          Is.Null);
+
+            clock.Ahead = TimeSpan.FromDays(366);
+            Assert.That(a.Replicator.ForgetRemoved().Forgotten,  Is.EqualTo(0));
+
+            await a.Replicator.SyncAsync();
+            Assert.That(a.Replicator.ForgetRemoved().Forgotten,  Is.EqualTo(1));
+
+        }
+
+        [Test]
+        public async Task APeerThatWasAway_StillLearnsOfTheRemoval_AndOneRemovedIsNotWaitedFor()
+        {
+
+            await using var c = await Node.Start("c", root, Clock: clock);
+            const String other = "another-secret-two-servers-share-0123456789";
+
+            a.Peers.Add("c", c.Base, other, null);
+            c.Peers.Add("a", a.Base, other, null);
+
+            await Write(a, "/team/old.txt", "of old");
+            await SyncAll();
+            await c.Replicator.SyncAsync();
+            await a.Replicator.SyncAsync();
+            Assert.That(await Read(c, "/team/old.txt"), Is.EqualTo("of old"));
+
+            // c is off for more than a year.
+            await RemoveOldTxt();
+            await SyncAll();
+            await SyncAll();
+            clock.Ahead = TimeSpan.FromDays(400);
+
+            var (forgotten, waiting, peers) = a.Replicator.ForgetRemoved();
+
+            Assert.That(forgotten,  Is.EqualTo(0));
+            Assert.That(waiting,    Is.EqualTo(1));
+            Assert.That(peers,      Is.EqualTo(new[] { "c" }));
+
+            await c.Replicator.SyncAsync();
+            Assert.That(await Read(c, "/team/old.txt"), Is.Null, "removed there, and not brought back");
+            await SyncAll();
+            Assert.That(await Read(a, "/team/old.txt"), Is.Null);
+
+            // Off again, and for good this time.
+            await RemoveOldTxt();
+            await SyncAll();
+            await SyncAll();
+            clock.Ahead = TimeSpan.FromDays(800);
+
+            Assert.That(a.Replicator.ForgetRemoved().Peers,      Is.EqualTo(new[] { "c" }));
+            a.Peers.Remove("c");
+            Assert.That(a.Replicator.ForgetRemoved().Forgotten,  Is.EqualTo(1));
+
+        }
+
+        [Test]
+        public async Task Running_ARemovalIsForgotten_WithoutBeingAsked()
+        {
+
+            await RemoveOldTxt();
+            await SyncAll();
+
+            clock.Ahead = TimeSpan.FromDays(366);
+
+            a.Replicator.Start();
+            b.Replicator.Start();
+
+            var until = DateTime.UtcNow.AddSeconds(30);
+
+            while ((Remembers(a, "/old.txt") || Remembers(b, "/old.txt")) && DateTime.UtcNow < until)
+                await Task.Delay(100);
+
+            Assert.That(Remembers(a, "/old.txt"),        Is.False);
+            Assert.That(Remembers(b, "/old.txt"),        Is.False);
+            Assert.That(await Read(a, "/team/old.txt"),  Is.Null);
 
         }
 
