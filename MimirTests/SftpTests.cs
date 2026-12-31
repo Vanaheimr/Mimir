@@ -374,11 +374,55 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
             Assert.That(await Refused(async () => await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { Permissions = 0x81FF })),         Is.EqualTo(SftpStatusCode.OpUnsupported));
             Assert.That(await Refused(async () => await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { UserId = 0, GroupId = 0 })),     Is.EqualTo(SftpStatusCode.OpUnsupported));
-            Assert.That(await Refused(async () => await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { Size = 0, Permissions = 0x81FF })), Is.EqualTo(SftpStatusCode.OpUnsupported));
+            Assert.That(await Refused(async () => await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { Size = 0, UserId = 0, GroupId = 0 })), Is.EqualTo(SftpStatusCode.OpUnsupported));
             Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("0123"), "all or nothing");
 
             await using var bob = Sftp("bob");
             Assert.That(await Refused(async () => await bob.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { ModifyTime = then })), Is.EqualTo(SftpStatusCode.PermissionDenied));
+
+        }
+
+        [Test]
+        public async Task AnotherMode_IsPassedOver_WhereATimeOrASizeComesWithIt()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            var then = new DateTimeOffset(2020, 2, 2, 12, 0, 0, TimeSpan.Zero);
+
+            // As "put -p" of a file with the mode 0600 does it, before the close.
+            var handle = await sftp.OpenAsync("/home/private.txt", Upload);
+            await sftp.WriteAsync(handle, 0, "private"u8.ToArray());
+            await sftp.SetAttributesAsync("/home/private.txt", new SftpFileAttributes { Permissions = 0x8180, AccessTime = then, ModifyTime = then });
+            await sftp.CloseAsync(handle);
+
+            // On a file and a directory that are there already.
+            await sftp.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { Permissions = 0x81FF, Size = 4, ModifyTime = then });
+            await sftp.SetAttributesAsync("/photos/album",     new SftpFileAttributes { Permissions = 0x41C0, ModifyTime = then });
+
+            var written    = await sftp.StatAsync("/home/private.txt");
+            var file       = await sftp.StatAsync("/photos/notes.txt");
+            var directory  = await sftp.StatAsync("/photos/album");
+
+            Assert.Multiple(() => {
+                Assert.That(OnDisk("homes", "alice", "private.txt"),  Is.EqualTo("private"));
+                Assert.That(OnDisk("photos", "notes.txt"),            Is.EqualTo("0123"));
+                Assert.That(written.  ModifyTime,                     Is.EqualTo(then));
+                Assert.That(file.     ModifyTime,                     Is.EqualTo(then));
+                Assert.That(directory.ModifyTime,                     Is.EqualTo(then));
+                Assert.That(written.  Permissions & 0xFFF,            Is.EqualTo(0x1A4), "the mode is the one Mimir shows");
+                Assert.That(file.     Permissions & 0xFFF,            Is.EqualTo(0x1A4));
+                Assert.That(directory.Permissions & 0xFFF,            Is.EqualTo(0x1ED));
+            });
+
+            // A mode alone is still refused: it would not be kept, and nobody would know.
+            Assert.That(await Refused(async () => await sftp.SetAttributesAsync("/photos/album", new SftpFileAttributes { Permissions = 0x41C0 })), Is.EqualTo(SftpStatusCode.OpUnsupported));
+
+            // Who may not write gets no further with a mode than without one.
+            await using var bob = Sftp("bob");
+            Assert.That(await Refused(async () => await bob.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { Permissions = 0x8180, ModifyTime = then })), Is.EqualTo(SftpStatusCode.PermissionDenied));
+            Assert.That(await Refused(async () => await bob.SetAttributesAsync("/photos/notes.txt", new SftpFileAttributes { Permissions = 0x8180, Size = 0 })),          Is.EqualTo(SftpStatusCode.PermissionDenied));
+            Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("0123"));
 
         }
 

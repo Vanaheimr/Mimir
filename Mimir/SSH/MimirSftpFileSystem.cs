@@ -538,10 +538,11 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         #region SetAttributesAsync     (Path, Attributes, ...)
 
         /// <summary>
-        /// The size of a file, and the time of the last change - all of what is
-        /// asked for, or none of it. Mimir keeps no owners, and no permissions
-        /// but who may write: a change of either is refused, as is a mode other
-        /// than the one STAT tells.
+        /// The size of a file, and the time of the last change. Mimir keeps no
+        /// owners, and no permissions but who may write: a change of the owner is
+        /// refused, and then nothing of the request is done. A mode other than
+        /// the one STAT tells is refused where nothing else is asked for, and
+        /// passed over where a size or a time comes with it.
         /// </summary>
         public ValueTask SetAttributesAsync(String              Path,
                                             SftpFileAttributes  Attributes,
@@ -559,7 +560,14 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    if (Attributes.UserId is not null || Attributes.GroupId is not null)
                        throw new SftpException(SftpStatusCode.OpUnsupported, "Mimir keeps no owners.");
 
-                   if (Attributes.Permissions is UInt32 permissions)
+                   // OpenSSH's "put -p" and "scp -p" send the mode and the time of
+                   // the local file in one request: refused for the mode, the time
+                   // would be lost. A mode alone is a chmod, and whoever asks for
+                   // that has to hear that it is not kept.
+                   if (Attributes.Permissions is UInt32 permissions &&
+                       Attributes.Size        is null &&
+                       Attributes.ModifyTime  is null &&
+                       Attributes.AccessTime  is null)
                    {
 
                        var shown = entry is null ? fileMode : this.Attributes(entry).Permissions!.Value;
