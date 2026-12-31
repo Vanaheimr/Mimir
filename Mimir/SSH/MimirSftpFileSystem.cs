@@ -541,8 +541,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// The size of a file, and the time of the last change. Mimir keeps no
         /// owners, and no permissions but who may write: a change of the owner is
         /// refused, and then nothing of the request is done. A mode other than
-        /// the one STAT tells is refused where nothing else is asked for, and
-        /// passed over where a size or a time comes with it.
+        /// the one STAT tells is passed over where the login may write, and
+        /// refused where it may not.
         /// </summary>
         public ValueTask SetAttributesAsync(String              Path,
                                             SftpFileAttributes  Attributes,
@@ -560,20 +560,18 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                    if (Attributes.UserId is not null || Attributes.GroupId is not null)
                        throw new SftpException(SftpStatusCode.OpUnsupported, "Mimir keeps no owners.");
 
-                   // OpenSSH's "put -p" and "scp -p" send the mode and the time of
-                   // the local file in one request: refused for the mode, the time
-                   // would be lost. A mode alone is a chmod, and whoever asks for
-                   // that has to hear that it is not kept.
-                   if (Attributes.Permissions is UInt32 permissions &&
-                       Attributes.Size        is null &&
-                       Attributes.ModifyTime  is null &&
-                       Attributes.AccessTime  is null)
+                   // Clients send the mode of the local file along unasked: "put -p"
+                   // together with the time, which a refusal would lose, "scp -r" for
+                   // every directory it makes, Midnight Commander for every file. A
+                   // chmod looks the same as the last two, so it seems to work, too -
+                   // STAT goes on telling the mode Mimir shows.
+                   if (Attributes.Permissions is UInt32 permissions && entry is { CanWrite: false })
                    {
 
-                       var shown = entry is null ? fileMode : this.Attributes(entry).Permissions!.Value;
+                       var shown = this.Attributes(entry).Permissions!.Value;
 
                        if ((permissions & 0xFFF) != (shown & 0xFFF))
-                           throw new SftpException(SftpStatusCode.OpUnsupported, $"Mimir keeps no permissions but who may write; '{path}' is {Convert.ToString(shown & 0xFFF, 8)}.");
+                           throw new SftpException(SftpStatusCode.PermissionDenied, $"'{Login}' may not change '{path}'.");
 
                    }
 

@@ -635,10 +635,11 @@ OpenSSH's extensions): `sftp`, WinSCP, FileZilla, rclone, sshfs.
 - **SETSTAT** sets the size and the time of the last change — on an open
   file, at the moment it is written, which is what `put -p` needs. Mimir
   keeps no owners and no permissions but who may write. A change of the owner
-  is refused, and then nothing of the request is done. So is a mode other than
-  the one shown, where it is all that is asked for (`chmod`). Where a size or
-  a time comes with it, as in `put -p` and `scp -p`, those are set, and the
-  mode is passed over without a word.
+  is refused, and then nothing of the request is done. A mode other than the
+  one shown is passed over without a word where the login may write, because
+  `put -p`, `scp -r` and Midnight Commander send that of the local file along:
+  a `chmod` seems to work, but changes nothing. Where the login may not write,
+  it is `Permission denied`.
 - No symbolic links: Mimir's storages have none.
 
 ### Sync over SSH
