@@ -26,7 +26,7 @@ TOTP.NET.
 | Folder | What |
 |--------|------|
 | `Mimir/FileSystem/` | `VirtualPath` — the only way a path gets in, refusing `..`, device names, trailing dots, control characters; `VirtualFileSystem` and the per-login `FileSystemView` that decides who sees and may change what |
-| `Mimir/Storage/` | `IStorage` and its two implementations: `LocalStorage` (a directory on disk, jailed: no link below it is followed, writes are atomic) and `MemoryStorage` (for tests) |
+| `Mimir/Storage/` | `IStorage` and its two implementations: `LocalStorage` (a directory on disk, jailed: no link below it is followed, writes are atomic, and a file can be replaced while it is read — on Windows on NTFS and ReFS) and `MemoryStorage` (for tests) |
 | `Mimir/Accounts/` | the logins in `users.json`, passwords as PBKDF2 PHC strings via Hermod's `SecurePassword`; a new one has 12 characters at least (`Accounts.MinPasswordLength`), those it has already are kept; `Passkeys`, one JSON file per login |
 | `Mimir/Versions/` | `Versions`: the trash and the old versions of files, kept beside what they are of. See below |
 | `Mimir/Mounts/` | the mounts in `mounts.json`, with grants for a login, `@group` or `*`, read or read-write |

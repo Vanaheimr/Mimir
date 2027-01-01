@@ -104,8 +104,8 @@ namespace org.GraphDefined.Vanaheimr.Mimir
         /// while a handle is still open, there is none, and only the next change
         /// makes a new one from the file - as long as it is still the one with
         /// this <see cref="ETag"/>. Until then handles that only read have it
-        /// open in <see cref="Stored"/>, and those that write do not: Windows
-        /// lets nobody replace a file that is open.
+        /// open in <see cref="Stored"/>, and those that write do not: on
+        /// Windows an open file keeps its directory from being renamed.
         /// </remarks>
         private sealed class Draft(VirtualPath Path)
         {

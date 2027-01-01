@@ -63,6 +63,73 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
 
+        /// <summary>
+        /// The ways one file takes the place of another.
+        /// </summary>
+        public enum Replacing { Write, Commit, Move }
+
+        protected async Task Replace(String Path, Byte[] Content, Replacing How)
+        {
+            switch (How)
+            {
+
+                case Replacing.Write:
+                    await Storage.WriteAsync(P(Path), new MemoryStream(Content), Overwrite: true);
+                    break;
+
+                case Replacing.Commit:
+                    await using (var staged = await Storage.StageAsync(P(Path), KeepContent: false))
+                    {
+                        await staged.Content.WriteAsync(Content);
+                        await staged.CommitAsync(Overwrite: true);
+                    }
+                    break;
+
+                case Replacing.Move:
+                    await Storage.WriteAsync(P(Path + ".new"), new MemoryStream(Content), Overwrite: false);
+                    await Storage.MoveAsync (P(Path + ".new"), P(Path), Overwrite: true);
+                    break;
+
+            }
+        }
+
+        [Test]
+        public async Task AFileBeingRead_CanBeReplaced_AndItsReaderGoesOnWithWhatItWas([Values] Replacing How)
+        {
+
+            var before = new Byte[500_000];
+            var after  = new Byte[300_000];
+            new Random(1).NextBytes(before);
+            new Random(2).NextBytes(after);
+
+            await Storage.WriteAsync(P("/film.bin"), new MemoryStream(before), Overwrite: false);
+
+            await using var first   = await Storage.OpenReadAsync(P("/film.bin"));
+            await using var second  = await Storage.OpenReadAsync(P("/film.bin"));
+            var             begun   = new Byte[1000];
+            await first.ReadExactlyAsync(begun);
+
+            await Replace("/film.bin", after, How);
+            await Replace("/film.bin", after, How);
+
+            var rest = new MemoryStream();
+            await first.CopyToAsync(rest);
+
+            Assert.Multiple(async () => {
+                Assert.That(begun.Concat(rest.ToArray()).SequenceEqual(before),  Is.True, "the reader goes on with what it was");
+                Assert.That(second.Length,                                       Is.EqualTo(before.Length));
+                Assert.That((await Storage.StatAsync(P("/film.bin")))!.Length,   Is.EqualTo(after.Length));
+            });
+
+            await using var anew = await Storage.OpenReadAsync(P("/film.bin"));
+            var now = new MemoryStream();
+            await anew.CopyToAsync(now);
+            Assert.That(now.ToArray().SequenceEqual(after), Is.True);
+
+            Assert.That((await Storage.ListAsync(VirtualPath.Root)).Select(entry => entry.Name), Is.EqualTo(new[] { "film.bin" }));
+
+        }
+
         [Test]
         public async Task Write_Then_Read_RoundTrips()
         {
@@ -385,6 +452,54 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
             await Storage.WriteAsync(P("/a.bin"), new MemoryStream(new Byte[200_000]), Overwrite: false);
 
             Assert.That(Directory.GetFiles(root).Select(Path.GetFileName), Is.EqualTo(new[] { "a.bin" }));
+
+        }
+
+        [Test]
+        public async Task AFileBeingRead_CanBeReplaced_WithALongPath([Values] Replacing How)
+        {
+
+            var folder = "";
+
+            for (var i = 0; i < 4; i++)
+            {
+                folder += "/" + new String((Char) ('a' + i), 80);
+                await Storage.CreateDirectoryAsync(P(folder));
+            }
+
+            var file = $"{folder}/\u00e4\u4e2d.txt";
+
+            await Storage.WriteAsync(P(file), Bytes("old"), Overwrite: false);
+
+            await using (await Storage.OpenReadAsync(P(file)))
+                await Replace(file, "new"u8.ToArray(), How);
+
+            Assert.That(await Read(file), Is.EqualTo("new"));
+
+        }
+
+        [Test]
+        [Platform("Win")]
+        public async Task WhatWindowsProtects_IsNotReplaced([Values] Replacing How)
+        {
+
+            var file = Path.Combine(root, "a.txt");
+
+            await Storage.WriteAsync(P("/a.txt"), Bytes("old"), Overwrite: false);
+
+            File.SetAttributes(file, FileAttributes.ReadOnly);
+            await using (await Storage.OpenReadAsync(P("/a.txt")))
+                ThrowsVfs(VirtualFileSystemError.AccessDenied, () => Replace("/a.txt", "new"u8.ToArray(), How));
+            File.SetAttributes(file, FileAttributes.Normal);
+
+            File.Delete(file + ".new");
+
+            // Another program that lets nobody replace what it has open.
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+                Assert.That(async () => await Replace("/a.txt", "new"u8.ToArray(), How), Throws.Exception);
+
+            Assert.That(await Read("/a.txt"), Is.EqualTo("old"));
+            Assert.That(Directory.GetFiles(root, "*.part"), Is.Empty);
 
         }
 

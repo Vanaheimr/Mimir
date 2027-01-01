@@ -246,7 +246,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                 try
                 {
-                    System.IO.File.Move(temporary, target, Overwrite);
+                    FileReplace.Move(temporary, target, Overwrite);
                 }
                 catch (IOException) when (!Overwrite && System.IO.File.Exists(target))
                 {
@@ -406,7 +406,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                        Directory.Move(source, target);
 
                    else
-                       File.Move(source, target, Overwrite);
+                       FileReplace.Move(source, target, Overwrite);
 
                    return Stat(To, target)!;
 
@@ -570,7 +570,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
                     try
                     {
-                        System.IO.File.Move(Temporary, Target, Overwrite);
+                        FileReplace.Move(Temporary, Target, Overwrite);
                     }
                     catch (IOException) when (!Overwrite && System.IO.File.Exists(Target))
                     {

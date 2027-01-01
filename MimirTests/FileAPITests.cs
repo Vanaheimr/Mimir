@@ -515,6 +515,44 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
+        public async Task AFileBeingDownloaded_CanBeReplaced_OverHTTP_AndWebDAV()
+        {
+
+            using var alice   = Alice();
+            var       before  = new Byte[40_000_000];
+            new Random(1).NextBytes(before);
+
+            File.WriteAllBytes(Path.Combine(root, "photos", "film.bin"), before);
+
+            // More than all buffers on the way hold: the server is still reading.
+            using var download  = await alice.GetAsync(Files("/photos/film.bin"), HttpCompletionOption.ResponseHeadersRead);
+            await using var content = await download.Content.ReadAsStreamAsync();
+            var       begun     = new Byte[1000];
+            await content.ReadExactlyAsync(begun);
+
+            using var put       = await Put(alice, "/photos/film.bin", "over HTTP"u8.ToArray());
+            Assert.That(put.StatusCode, Is.EqualTo(HttpStatusCode.OK), await put.Content.ReadAsStringAsync());
+
+            using var second    = await alice.GetAsync(Files("/photos/film.bin"));
+            Assert.That(await second.Content.ReadAsStringAsync(), Is.EqualTo("over HTTP"));
+
+            File.WriteAllBytes(Path.Combine(root, "photos", "other.bin"), before);
+
+            using var another   = await alice.GetAsync(Files("/photos/other.bin"), HttpCompletionOption.ResponseHeadersRead);
+            await (await another.Content.ReadAsStreamAsync()).ReadExactlyAsync(new Byte[1000]);
+
+            using var davPut    = await alice.PutAsync("dav/photos/other.bin", new ByteArrayContent("over WebDAV"u8.ToArray()));
+            Assert.That((Int32) davPut.StatusCode, Is.EqualTo(204).Or.EqualTo(200), await davPut.Content.ReadAsStringAsync());
+            Assert.That(File.ReadAllText(Path.Combine(root, "photos", "other.bin")), Is.EqualTo("over WebDAV"));
+
+            // The first download ends with the file it began with.
+            var rest = new MemoryStream();
+            await content.CopyToAsync(rest);
+            Assert.That(begun.Concat(rest.ToArray()).SequenceEqual(before), Is.True);
+
+        }
+
+        [Test]
         public async Task Download_ClosesTheFile()
         {
 

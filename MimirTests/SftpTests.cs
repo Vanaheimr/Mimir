@@ -676,6 +676,26 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
         }
 
         [Test]
+        public async Task AFileSomebodyReads_CanBeReplaced()
+        {
+
+            await using var sftp   = Sftp("alice");
+            await using var other  = Sftp("bob");
+
+            var reader = await other.OpenAsync("/photos/notes.txt", SftpOpenFlags.Read);
+
+            await sftp.CloseAsync(await Begin(sftp, "/photos/notes.txt", "new"));
+            Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("new"));
+
+            await sftp.CloseAsync(await Begin(sftp, "/photos/notes.tmp", "newer"));
+            await sftp.RenameReplacingAsync("/photos/notes.tmp", "/photos/notes.txt");
+
+            Assert.That(OnDisk("photos", "notes.txt"),         Is.EqualTo("newer"));
+            Assert.That(await other.ReadAsync(reader, 0, 100), Is.EqualTo("0123456789"u8.ToArray()));
+
+        }
+
+        [Test]
         public async Task AFileBegunAnew_IsNotPublishedHalfWritten_ByTheCloseOfTheOldWriter()
         {
 
