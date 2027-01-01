@@ -484,6 +484,36 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         }
 
+        /// <summary>
+        /// "copy%20of.txt" is a name like any other: encoded once more in every
+        /// request, in the Destination and in the hrefs of a listing.
+        /// </summary>
+        [Test]
+        public async Task ANameWithAPercentTriplet_IsANameLikeAnyOther()
+        {
+
+            using var alice = Alice();
+
+            using (var put = await Put(alice, "dav/team/copy%2520of.txt", "x"))
+                Assert.That(put.StatusCode, Is.EqualTo(HttpStatusCode.Created), await put.Content.ReadAsStringAsync());
+
+            Assert.That(File.Exists(Path.Combine(root, "team", "copy%20of.txt")), Is.True);
+
+            using (var list = await Send(alice, "PROPFIND", "dav/team/", null, ("Depth", "1")))
+                Assert.That((await XML(list)).Descendants(D + "href").Select(href => href.Value), Is.EquivalentTo(new[] { "/dav/team/", "/dav/team/copy%2520of.txt" }));
+
+            using (var moved = await Send(alice, "MOVE", "dav/team/copy%2520of.txt", null, ("Destination", "/dav/team/50%25AB.txt")))
+                Assert.That(moved.StatusCode, Is.EqualTo(HttpStatusCode.Created));
+
+            Assert.That(await alice.GetStringAsync("dav/team/50%25AB.txt"), Is.EqualTo("x"));
+
+            using (var delete = await alice.DeleteAsync("dav/team/50%25AB.txt"))
+                Assert.That(delete.StatusCode, Is.EqualTo(HttpStatusCode.NoContent));
+
+            Assert.That(Directory.GetFileSystemEntries(Path.Combine(root, "team")), Is.Empty);
+
+        }
+
         [Test]
         public async Task ALockedFile_IsChangedOnlyWithItsToken_ByItsLogin()
         {

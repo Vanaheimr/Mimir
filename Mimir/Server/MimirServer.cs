@@ -414,6 +414,9 @@ namespace org.GraphDefined.Vanaheimr.Mimir
             // /api in the API's own JSON error, like every other error there.
             HTTPServer.FormatRefusal = RefusalJSON;
 
+            // "copy%20of.txt" is a name, and is sent as "copy%2520of.txt".
+            HTTPServer.MayContainPercentTriplets = HasNamesInIt;
+
             var api = HTTPServer.AddHTTPAPI(APIRoot);
 
             api.AddHandler(HTTPPath.Root + "v1/status",
@@ -561,6 +564,24 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                 new JProperty("message",  Message)
                             ),
                             Decorate);
+
+        #endregion
+
+        #region (private static) HasNamesInIt(Path)
+
+        /// <summary>
+        /// Whether the path of a request may name a file or a directory: one of the
+        /// API, of WebDAV, or of a page that shows a directory or a link. Hermod
+        /// refuses a '%' and two hex digits in a decoded segment elsewhere, for fear
+        /// of a second decoding. Here every segment is decoded exactly once, from
+        /// the request-target as it was sent - and has to stay that way.
+        /// </summary>
+        private static Boolean HasNamesInIt(String Path)
+
+            => Path.StartsWith($"{APIRoot}/",    StringComparison.Ordinal) ||
+               Path.StartsWith($"{WebDAVRoot}/", StringComparison.Ordinal) ||
+               Path.StartsWith("/files/",        StringComparison.Ordinal) ||
+               Path.StartsWith("/s/",            StringComparison.Ordinal);
 
         #endregion
 

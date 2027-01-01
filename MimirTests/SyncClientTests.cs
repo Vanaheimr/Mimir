@@ -414,6 +414,44 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         }
 
+        /// <summary>
+        /// "copy%20of.txt", as a browser saves it, is a name like any other - in
+        /// every request of a pass, and in the pieces of a larger file.
+        /// </summary>
+        [Test]
+        public async Task Sync_ANameWithAPercentTriplet_IsANameLikeAnyOther()
+        {
+
+            await Write(a, "/home/50%AB/there%20.txt", "from there", Then);
+
+            var large              = new String('x', 2500);
+            var (folder, _, local) = Client("laptop", [ a ], PiecesFrom: 2000);
+
+            WriteLocal(local, "100%25 sure/copy%20of.txt", "from here");
+            WriteLocal(local, "large%2Ffile.txt",          large);
+
+            var report = await folder.SyncAsync();
+
+            Assert.That(report.Downloaded,                                      Is.EqualTo(1));
+            Assert.That(report.Uploaded,                                        Is.EqualTo(2));
+            Assert.That(ReadLocal(local, "50%AB/there%20.txt"),                 Is.EqualTo("from there"));
+            Assert.That(await Read(a, "/home/100%25 sure/copy%20of.txt"),       Is.EqualTo("from here"));
+            Assert.That(await Read(a, "/home/large%2Ffile.txt"),                Is.EqualTo(large));
+
+            // The other server has it as well.
+            await SyncAll();
+            Assert.That(await Read(b, "/home/100%25 sure/copy%20of.txt"),       Is.EqualTo("from here"));
+
+            File.Delete(Path.Combine(local, "100%25 sure", "copy%20of.txt"));
+
+            Assert.That((await folder.SyncAsync()).RemovedThere,                Is.EqualTo(1));
+            Assert.That(await Stat(a, "/home/100%25 sure/copy%20of.txt"),       Is.Null);
+
+            await a.Replicator.SettleAsync();
+            Assert.That((await folder.SyncAsync()).Changed,                     Is.False);
+
+        }
+
         [Test]
         public async Task Sync_ChangedThere_ChangedHere()
         {

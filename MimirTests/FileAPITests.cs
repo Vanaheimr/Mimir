@@ -364,6 +364,55 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         }
 
+        /// <summary>
+        /// A browser that saves "copy of.txt" may call it "copy%20of.txt": a name
+        /// like any other, sent as "copy%2520of.txt" - in the API, and for the
+        /// page that shows a directory of that name.
+        /// </summary>
+        [TestCase("copy%20of.txt",       TestName = "{m}(%20)")]
+        [TestCase("50%AB.pdf",           TestName = "{m}(% and two hex digits)")]
+        [TestCase("a%2Fb.txt",           TestName = "{m}(what would be a slash, decoded twice)")]
+        [TestCase("%2e%2e",              TestName = "{m}(what would be '..', decoded twice)")]
+        [TestCase("%252e%252E%5c.txt",   TestName = "{m}(encoded over and over)")]
+        public async Task ANameWithAPercentTriplet_IsANameLikeAnyOther(String Name)
+        {
+
+            using var client = Alice();
+
+            using (var put = await Put(client, "/home/" + Name, Encoding.UTF8.GetBytes(Name)))
+                Assert.That(put.StatusCode, Is.EqualTo(HttpStatusCode.Created), await put.Content.ReadAsStringAsync());
+
+            Assert.That(Directory.GetFileSystemEntries(Path.Combine(root, "homes", "alice")).Select(Path.GetFileName), Is.EqualTo(new[] { Name }), "on the disk, and nothing beside it");
+
+            using (var list = await JSON(await client.GetAsync(List("/home"))))
+                Assert.That(list.RootElement.GetProperty("entries").EnumerateArray().Select(entry => entry.GetProperty("name").GetString()), Is.EqualTo(new[] { Name }));
+
+            Assert.That(await client.GetStringAsync(Files("/home/" + Name)), Is.EqualTo(Name));
+
+            using (var delete = await client.DeleteAsync(Files("/home/" + Name)))
+                Assert.That(delete.IsSuccessStatusCode, Is.True, delete.StatusCode.ToString());
+
+            // A directory of that name, a file in it, and the page that shows it.
+            using (var folder = await client.PostAsync("api/v1/folders" + Encode("/home/" + Name), null))
+                Assert.That(folder.StatusCode, Is.EqualTo(HttpStatusCode.Created));
+
+            using (var put = await Put(client, $"/home/{Name}/in it.txt", "x"u8.ToArray()))
+                Assert.That(put.StatusCode, Is.EqualTo(HttpStatusCode.Created));
+
+            Assert.That(File.Exists(Path.Combine(root, "homes", "alice", Name, "in it.txt")), Is.True);
+
+            using (var page = await client.GetAsync("files" + Encode("/home/" + Name)))
+            {
+                Assert.That(page.StatusCode,                             Is.EqualTo(HttpStatusCode.OK), "a reload of the page");
+                Assert.That(page.Content.Headers.ContentType?.MediaType, Is.EqualTo("text/html"));
+            }
+
+            // Elsewhere there are no such names, and Hermod refuses them as before.
+            using (var other = await client.GetAsync("assets/" + Uri.EscapeDataString(Name)))
+                Assert.That(other.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest));
+
+        }
+
         #endregion
 
         #region Downloading

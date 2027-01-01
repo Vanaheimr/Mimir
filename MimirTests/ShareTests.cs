@@ -344,6 +344,30 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         }
 
+        /// <summary>
+        /// A name such as "copy%20of.txt" behind a link - and one that would be a
+        /// way out, were it decoded twice, is a name that is not there.
+        /// </summary>
+        [Test]
+        public async Task ANameWithAPercentTriplet_BehindALink_IsANameLikeAnyOther()
+        {
+
+            File.WriteAllText(Path.Combine(root, "photos", "album", "copy%20of.txt"), "copy");
+
+            var (_, token)    = await AliceShares("/photos/album");
+            using var visitor = Visitor();
+
+            Assert.That(await visitor.GetStringAsync($"api/v1/shared/{token}/files/copy%2520of.txt"), Is.EqualTo("copy"));
+
+            using (var page = await visitor.GetAsync($"s/{token}/copy%2520of.txt"))
+                Assert.That(page.StatusCode, Is.EqualTo(HttpStatusCode.OK), "a reload of the page");
+
+            foreach (var escape in new[] { "%252E%252E", "..%252F", "%252E%252E%252F%252E%252E", "%25252E%25252E" })
+                using (var outside = await visitor.GetAsync($"api/v1/shared/{token}/files/{escape}/outside.txt"))
+                    Assert.That((await Answer(outside)).Status, Is.EqualTo(HttpStatusCode.NotFound), escape);
+
+        }
+
         [Test]
         public async Task OnlyWhoMayChangeIt_MayShareIt()
         {

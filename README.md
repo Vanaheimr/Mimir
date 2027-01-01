@@ -60,7 +60,8 @@ TOTP.NET.
 ## The HTTP API
 
 Everything below `/api/v1`; a path after a route is a path of the virtual
-file system as the login sees it, each segment percent-encoded on its own.
+file system as the login sees it, each segment percent-encoded on its own —
+once: a file called `copy%20of.txt` is `copy%2520of.txt` there.
 
 | Request | What it does |
 |---------|--------------|
