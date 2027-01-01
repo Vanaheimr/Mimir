@@ -623,6 +623,13 @@ OpenSSH's extensions): `sftp`, WinSCP, FileZilla, rclone, sshfs.
   open — the connection gone, the session ended — throws it away, and the
   file stays as it was. A file opened to be read and written begins with
   what is in it.
+- **The session that writes a file sees it at once**, as far as it is
+  written: `stat`, listings and another open show it, and all handles opened
+  since share it. Each close makes the file what is written by then. It can be
+  renamed and removed before it is closed, and a close that comes late brings
+  nothing back; a rename makes it the file under its new name. sshfs needs
+  this: it sends the close after the program has gone on, and the next
+  program may be faster.
 - **Locks hold**: SFTP has no lock tokens to give along, so what is locked
   over WebDAV is `Permission denied` here — at the open, and again at the
   close, should somebody have locked the file meanwhile.

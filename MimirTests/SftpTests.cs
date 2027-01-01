@@ -462,6 +462,376 @@ namespace org.GraphDefined.Vanaheimr.Mimir.Tests
 
         }
 
+        #region A file being written, for the session that writes it
+
+        private static SftpOpenFlags Writing
+            => SftpOpenFlags.Write | SftpOpenFlags.Create;
+
+        private static async Task<String> Content(MimirSftpFileSystem Sftp, String Path)
+        {
+
+            var handle = await Sftp.OpenAsync(Path, SftpOpenFlags.Read);
+
+            try
+            {
+                return Encoding.UTF8.GetString(await Sftp.ReadAsync(handle, 0, 1000));
+            }
+            finally
+            {
+                await Sftp.CloseAsync(handle);
+            }
+
+        }
+
+        private static async Task<String> Begin(MimirSftpFileSystem Sftp, String Path, String Text, SftpOpenFlags Flags = Upload)
+        {
+            var handle = await Sftp.OpenAsync(Path, Flags);
+            await Sftp.WriteAsync(handle, 0, Encoding.UTF8.GetBytes(Text));
+            return handle;
+        }
+
+        private static async Task<Dictionary<String, Int64?>> Listed(MimirSftpFileSystem Sftp, String Path)
+        {
+            var handle   = await Sftp.OpenDirectoryAsync(Path);
+            var entries  = await Sftp.ReadDirectoryAsync(handle);
+            await Sftp.CloseAsync(handle);
+            return entries.ToDictionary(entry => entry.Name, entry => entry.Attributes.Size);
+        }
+
+        private String InHome(String Name)
+            => OnDisk("homes", "alice", Name);
+
+        private Boolean IsInHome(String Name)
+            => File.Exists(Path.Combine(root, "homes", "alice", Name));
+
+
+        [Test]
+        public async Task AFileBeingWritten_IsThere_ForItsSession_AndForNobodyElse()
+        {
+
+            await using var sftp   = Sftp("alice");
+            await using var other  = Sftp("alice");
+
+            var created   = await Begin(sftp, "/home/new.txt",     "one");
+            var replaced  = await Begin(sftp, "/photos/notes.txt", "new");
+
+            Assert.Multiple(async () => {
+
+                Assert.That(await Content(sftp, "/home/new.txt"),                Is.EqualTo("one"));
+                Assert.That(await Content(sftp, "/photos/notes.txt"),            Is.EqualTo("new"));
+                Assert.That((await sftp.StatAsync("/home/new.txt")).Size,        Is.EqualTo(3));
+                Assert.That(await Listed(sftp, "/home"),                         Is.EqualTo(new Dictionary<String, Int64?> { ["new.txt"] = 3 }));
+                Assert.That((await Listed(sftp, "/photos"))["notes.txt"],        Is.EqualTo(3));
+
+                Assert.That(await Content(other, "/photos/notes.txt"),           Is.EqualTo("0123456789"));
+                Assert.That((await Listed(other, "/photos"))["notes.txt"],       Is.EqualTo(10));
+                Assert.That(await Listed(other, "/home"),                        Is.Empty);
+
+            });
+
+            Assert.That(await Refused(async () => await other.OpenAsync("/home/new.txt", SftpOpenFlags.Read)),                            Is.EqualTo(SftpStatusCode.NoSuchFile));
+            Assert.That(await Refused(async () => await sftp. OpenAsync("/home/new.txt", Writing | SftpOpenFlags.Exclusive)),             Is.EqualTo(SftpStatusCode.Failure));
+            Assert.That(await Refused(async () => await sftp. MakeDirectoryAsync("/home/new.txt")),                                       Is.EqualTo(SftpStatusCode.Failure));
+
+            await sftp.CloseAsync(created);
+            await sftp.CloseAsync(replaced);
+
+            Assert.Multiple(() => {
+                Assert.That(InHome("new.txt"),              Is.EqualTo("one"));
+                Assert.That(OnDisk("photos", "notes.txt"),  Is.EqualTo("new"));
+                Assert.That(sftp.OpenHandles,               Is.EqualTo(0));
+                Assert.That(Leftovers(),                    Is.Empty);
+            });
+
+        }
+
+        [Test]
+        public async Task TwoWritersOfOneSession_WriteTheSameFile_WhicheverClosesFirst([Values] Boolean FirstClosesFirst)
+        {
+
+            await using var sftp = Sftp("alice");
+
+            var first   = await Begin(sftp, "/home/log.txt", "one\n", Writing);
+            var second  = await sftp.OpenAsync("/home/log.txt", Writing | SftpOpenFlags.Append);
+
+            // As sshfs sends "printf one > t; printf two >> t": WRITE, OPEN, CLOSE, WRITE.
+            if (FirstClosesFirst)
+            {
+                await sftp.CloseAsync(first);
+                Assert.That(InHome("log.txt"), Is.EqualTo("one\n"), "closed, and so there for everybody");
+            }
+
+            await sftp.WriteAsync(second, 0, "two\n"u8.ToArray());
+            Assert.That(await Content(sftp, "/home/log.txt"), Is.EqualTo("one\ntwo\n"));
+
+            await sftp.CloseAsync(second);
+            Assert.That(InHome("log.txt"), Is.EqualTo("one\ntwo\n"));
+
+            if (!FirstClosesFirst)
+                await sftp.CloseAsync(first);
+
+            Assert.Multiple(() => {
+                Assert.That(InHome("log.txt"),  Is.EqualTo("one\ntwo\n"));
+                Assert.That(sftp.OpenHandles,   Is.EqualTo(0));
+                Assert.That(Leftovers(),        Is.Empty);
+            });
+
+        }
+
+        [Test]
+        public async Task AReader_GoesOn_WhenTheFileItReadsIsClosed()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            var writer  = await Begin(sftp, "/home/new.txt", "0123456789");
+            var reader  = await sftp.OpenAsync("/home/new.txt", SftpOpenFlags.Read);
+
+            Assert.That(await sftp.ReadAsync(reader, 0, 5), Is.EqualTo("01234"u8.ToArray()));
+            await sftp.CloseAsync(writer);
+            Assert.That(await sftp.ReadAsync(reader, 5, 5), Is.EqualTo("56789"u8.ToArray()));
+
+            // Written anew, and given up: the reader keeps what it had.
+            var again   = await Begin(sftp, "/home/new.txt", "x");
+            await sftp.AbandonAsync(again);
+            Assert.That(await sftp.ReadAsync(reader, 0, 5), Is.EqualTo("01234"u8.ToArray()));
+
+            await sftp.CloseAsync(reader);
+
+            // Nothing was ever closed: nothing to go on reading.
+            writer  = await Begin(sftp, "/home/never.txt", "never");
+            reader  = await sftp.OpenAsync("/home/never.txt", SftpOpenFlags.Read);
+            await sftp.AbandonAsync(writer);
+            Assert.That(await Refused(async () => await sftp.ReadAsync(reader, 0, 5)), Is.EqualTo(SftpStatusCode.Failure));
+            await sftp.CloseAsync(reader);
+
+            Assert.Multiple(() => {
+                Assert.That(IsInHome("never.txt"),  Is.False);
+                Assert.That(sftp.OpenHandles,       Is.EqualTo(0));
+                Assert.That(Leftovers(),            Is.Empty);
+            });
+
+        }
+
+        [Test]
+        public async Task WhatWasClosed_Stays_WhenAnotherHandleIsLeftOpen()
+        {
+
+            var sftp    = Sftp("alice");
+            var first   = await Begin(sftp, "/home/log.txt", "one", Writing);
+            var second  = await sftp.OpenAsync("/home/log.txt", Writing | SftpOpenFlags.Append);
+
+            await sftp.CloseAsync(first);
+            await sftp.WriteAsync(second, 0, "two"u8.ToArray());
+            await sftp.DisposeAsync();
+
+            Assert.Multiple(() => {
+                Assert.That(InHome("log.txt"),  Is.EqualTo("one"));
+                Assert.That(Leftovers(),        Is.Empty);
+            });
+
+        }
+
+        [Test]
+        public async Task WhatSomebodyElseMadeOfAClosedFile_Counts_ThoughAHandleIsStillOpen()
+        {
+
+            await using var sftp   = Sftp("alice");
+            await using var other  = Sftp("alice");
+
+            var first  = await Begin(sftp, "/photos/notes.txt", "one");
+            var idle   = await sftp.OpenAsync("/photos/notes.txt", SftpOpenFlags.Read | SftpOpenFlags.Write);
+            await sftp.CloseAsync(first);
+
+            await other.CloseAsync(await Begin(other, "/photos/notes.txt", "somebody else's "));
+
+            Assert.That((await sftp.StatAsync("/photos/notes.txt")).Size,        Is.EqualTo(16));
+            Assert.That((await Listed(sftp, "/photos"))["notes.txt"],            Is.EqualTo(16));
+            Assert.That(await Content(sftp, "/photos/notes.txt"),                Is.EqualTo("somebody else's "));
+            Assert.That(await Refused(async () => await sftp.ReadAsync (idle, 0, 100)),             Is.EqualTo(SftpStatusCode.Failure));
+            Assert.That(await Refused(async () => await sftp.WriteAsync(idle, 0, "x"u8.ToArray())), Is.EqualTo(SftpStatusCode.Failure), "not into somebody else's file");
+
+            await sftp.CloseAsync(await Begin(sftp, "/photos/notes.txt", "and more", SftpOpenFlags.Write | SftpOpenFlags.Append));
+            await sftp.CloseAsync(idle);
+            Assert.That(OnDisk("photos", "notes.txt"),                           Is.EqualTo("somebody else's and more"));
+
+            // And removed by somebody else.
+            first  = await Begin(sftp, "/home/f", "one");
+            idle   = await sftp.OpenAsync("/home/f", SftpOpenFlags.Write);
+            await sftp. CloseAsync(first);
+            await other.RemoveAsync("/home/f");
+
+            Assert.That(await Refused(async () => await sftp.StatAsync("/home/f")),                     Is.EqualTo(SftpStatusCode.NoSuchFile));
+            Assert.That(await Refused(async () => await sftp.OpenAsync("/home/f", SftpOpenFlags.Read)), Is.EqualTo(SftpStatusCode.NoSuchFile));
+            Assert.That(await Listed(sftp, "/home"),                                                    Is.Empty);
+
+            await sftp.CloseAsync(idle);
+
+            Assert.Multiple(() => {
+                Assert.That(IsInHome("f"),     Is.False);
+                Assert.That(sftp.OpenHandles,  Is.EqualTo(0));
+                Assert.That(Leftovers(),       Is.Empty);
+            });
+
+        }
+
+        [Test]
+        public async Task AFileBegunAnew_IsNotPublishedHalfWritten_ByTheCloseOfTheOldWriter()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            var first   = await Begin(sftp, "/photos/notes.txt", "first");
+            var second  = await Begin(sftp, "/photos/notes.txt", "sec");
+
+            await sftp.CloseAsync(first);
+            Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("0123456789"), "half of the second is nobody's file");
+
+            await sftp.WriteAsync(second, 3, "ond"u8.ToArray());
+            await sftp.CloseAsync(second);
+            Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("second"));
+
+        }
+
+        [Test]
+        public async Task AFileRenamedBeforeItsCloseArrives_IsThereUnderItsNewNameOnly()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            // As an editor saves: a new file, renamed over the old one.
+            var handle  = await Begin(sftp, "/photos/notes.tmp", "saved");
+            await sftp.RenameReplacingAsync("/photos/notes.tmp", "/photos/notes.txt");
+            await sftp.CloseAsync(handle);
+
+            Assert.That(OnDisk("photos", "notes.txt"),                       Is.EqualTo("saved"));
+            Assert.That(File.Exists(Path.Combine(root, "photos", "notes.tmp")), Is.False);
+
+            // The old one's close is late, too, and must not win.
+            var old     = await Begin(sftp, "/home/b", "old");
+            var fresh   = await Begin(sftp, "/home/a", "new");
+            Assert.That(await Refused(async () => await sftp.RenameAsync("/home/a", "/home/b")), Is.EqualTo(SftpStatusCode.Failure), "SFTP's rename does not replace");
+            await sftp.RenameReplacingAsync("/home/a", "/home/b");
+            Assert.That(await Refused(async () => await sftp.WriteAsync(old, 0, "x"u8.ToArray())), Is.EqualTo(SftpStatusCode.Failure));
+            await sftp.CloseAsync(fresh);
+            await sftp.CloseAsync(old);
+
+            Assert.That(InHome("b"),    Is.EqualTo("new"));
+            Assert.That(IsInHome("a"),  Is.False);
+
+            // Opened, renamed, and only then written to.
+            handle = await sftp.OpenAsync("/home/b", SftpOpenFlags.Read | SftpOpenFlags.Write);
+            await sftp.RenameAsync("/home/b", "/home/c");
+            await sftp.WriteAsync(handle, 3, "er"u8.ToArray());
+            await sftp.CloseAsync(handle);
+
+            Assert.That(InHome("c"),    Is.EqualTo("newer"));
+            Assert.That(IsInHome("b"),  Is.False);
+
+            // With its directory - and written on afterwards.
+            await sftp.MakeDirectoryAsync("/home/dir");
+            handle = await Begin(sftp, "/home/dir/f", "one");
+            await sftp.RenameAsync("/home/dir", "/home/other");
+            await sftp.WriteAsync(handle, 3, "two"u8.ToArray());
+            Assert.That(await Content(sftp, "/home/other/f"), Is.EqualTo("onetwo"));
+            await sftp.CloseAsync(handle);
+
+            Assert.Multiple(() => {
+                Assert.That(OnDisk("homes", "alice", "other", "f"),                              Is.EqualTo("onetwo"));
+                Assert.That(Directory.Exists(Path.Combine(root, "homes", "alice", "dir")),       Is.False);
+                Assert.That(sftp.OpenHandles,                                                    Is.EqualTo(0));
+                Assert.That(Leftovers(),                                                         Is.Empty);
+            });
+
+        }
+
+        [Test]
+        public async Task AFileRemovedBeforeItsCloseArrives_StaysRemoved()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            await sftp.MakeDirectoryAsync("/home/dir");
+
+            var created   = await Begin(sftp, "/home/dir/new.txt",  "new");
+            var replaced  = await Begin(sftp, "/photos/notes.txt",  "new");
+
+            Assert.That(await Refused(async () => await sftp.RemoveDirectoryAsync("/home/dir")), Is.EqualTo(SftpStatusCode.Failure), "not empty");
+
+            await sftp.RemoveAsync("/home/dir/new.txt");
+            await sftp.RemoveAsync("/photos/notes.txt");
+            await sftp.RemoveDirectoryAsync("/home/dir");
+
+            Assert.That(await Refused(async () => await sftp.StatAsync("/photos/notes.txt")), Is.EqualTo(SftpStatusCode.NoSuchFile));
+
+            await sftp.CloseAsync(created);
+            await sftp.CloseAsync(replaced);
+
+            Assert.Multiple(() => {
+                Assert.That(File.Exists(Path.Combine(root, "photos", "notes.txt")),  Is.False);
+                Assert.That(sftp.OpenHandles,                                        Is.EqualTo(0));
+                Assert.That(Leftovers(),                                             Is.Empty);
+            });
+
+        }
+
+        [Test]
+        public async Task ALock_HoldsForOneMoreWriter_AndTheRefusedCloseLosesNothingOfTheOther()
+        {
+
+            var alice = fileSystem.For(accounts.Find("alice")!);
+
+            await using var sftp = Sftp("alice");
+
+            var first   = await Begin(sftp, "/photos/notes.txt", "one");
+            var second  = await sftp.OpenAsync("/photos/notes.txt", SftpOpenFlags.Write | SftpOpenFlags.Append);
+
+            var held    = await alice.LockAsync(VirtualPath.Parse("/photos/notes.txt"), Exclusive: true, Infinite: false, Owner: null, Timeout: TimeSpan.FromMinutes(5));
+
+            Assert.That(await Refused(async () => await sftp.OpenAsync("/photos/notes.txt", SftpOpenFlags.Write)), Is.EqualTo(SftpStatusCode.PermissionDenied));
+            Assert.That(await Refused(async () => await sftp.CloseAsync(first)),                                   Is.EqualTo(SftpStatusCode.PermissionDenied));
+            Assert.That(OnDisk("photos", "notes.txt"),                                                             Is.EqualTo("0123456789"));
+
+            fileSystem.Locks.Remove(held.Lock.Token);
+
+            await sftp.WriteAsync(second, 0, "two"u8.ToArray());
+            await sftp.CloseAsync(second);
+
+            Assert.That(OnDisk("photos", "notes.txt"), Is.EqualTo("onetwo"));
+
+        }
+
+        [Test]
+        public async Task TimeAndSize_SetOnAClosedFile_AreDoneAtOnce_ThoughAnotherHandleIsOpen()
+        {
+
+            await using var sftp = Sftp("alice");
+
+            var then    = new DateTimeOffset(2020, 2, 2, 12, 0, 0, TimeSpan.Zero);
+            var first   = await Begin(sftp, "/home/f.txt", "0123456789");
+            var second  = await sftp.OpenAsync("/home/f.txt", SftpOpenFlags.Read | SftpOpenFlags.Write);
+
+            // As "put -p" sets it, before the close: kept for the close.
+            await sftp.SetAttributesAsync("/home/f.txt", new SftpFileAttributes { ModifyTime = then });
+            await sftp.CloseAsync(first);
+            Assert.That(File.GetLastWriteTimeUtc(Path.Combine(root, "homes", "alice", "f.txt")), Is.EqualTo(then.UtcDateTime));
+
+            await sftp.SetAttributesAsync("/home/f.txt", new SftpFileAttributes { Size = 4, ModifyTime = then.AddYears(1) });
+
+            Assert.Multiple(async () => {
+                Assert.That(InHome("f.txt"),                                                           Is.EqualTo("0123"));
+                Assert.That(File.GetLastWriteTimeUtc(Path.Combine(root, "homes", "alice", "f.txt")),   Is.EqualTo(then.AddYears(1).UtcDateTime));
+                Assert.That((await sftp.StatAsync("/home/f.txt")).ModifyTime,                          Is.EqualTo(then.AddYears(1)));
+                Assert.That(Encoding.UTF8.GetString(await sftp.ReadAsync(second, 0, 100)),             Is.EqualTo("0123"));
+            });
+
+            await sftp.CloseAsync(second);
+            Assert.That(File.GetLastWriteTimeUtc(Path.Combine(root, "homes", "alice", "f.txt")), Is.EqualTo(then.AddYears(1).UtcDateTime), "nothing was written since");
+
+        }
+
+        #endregion
+
         [Test]
         public async Task ALoginRemovedWhileWriting_WritesNothing()
         {

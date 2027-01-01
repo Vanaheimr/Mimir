@@ -343,6 +343,29 @@ namespace org.GraphDefined.Vanaheimr.Mimir
                                                            CancellationToken  CancellationToken = default)
         {
 
+            var stored = await ToBeWritten(File, CancellationToken).ConfigureAwait(false);
+            var staged = await Shown(stored, () => stored.Storage.StageAsync(stored.Inside, KeepContent, CancellationToken)).ConfigureAwait(false);
+
+            return new StagedWrite(this, File, stored.Storage, staged);
+
+        }
+
+        /// <summary>
+        /// Nothing, where this login may write the file now, and nobody has
+        /// locked it; AccessDenied or Locked otherwise - for one more writer of
+        /// a file that is being written already.
+        /// </summary>
+        /// <param name="File">The file, which need not be there yet.</param>
+        /// <param name="CancellationToken">Stops the looking.</param>
+        public async ValueTask RequireWritableAsync(VirtualPath        File,
+                                                    CancellationToken  CancellationToken = default)
+
+            => await ToBeWritten(File, CancellationToken).ConfigureAwait(false);
+
+        private async ValueTask<Stored> ToBeWritten(VirtualPath        File,
+                                                    CancellationToken  CancellationToken)
+        {
+
             var stored = Writable(ResolveForCreate(File, $"write '{File.Name}' into"), "write");
 
             if (stored.IsStorageRoot)
@@ -352,9 +375,7 @@ namespace org.GraphDefined.Vanaheimr.Mimir
 
             RequireUnlocked(stored, Descendants: false, Membership: isNew);
 
-            var staged = await Shown(stored, () => stored.Storage.StageAsync(stored.Inside, KeepContent, CancellationToken)).ConfigureAwait(false);
-
-            return new StagedWrite(this, File, stored.Storage, staged);
+            return stored;
 
         }
 
