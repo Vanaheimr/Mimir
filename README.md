@@ -630,6 +630,9 @@ OpenSSH's extensions): `sftp`, WinSCP, FileZilla, rclone, sshfs.
   `posix-rename@openssh.com` replaces a file in one step. A move into another
   mount is refused, as everywhere — the client copies.
 - `remove` is for files, `rmdir` for empty directories.
+- **A name that is no valid UTF-8 is refused**, as over HTTP, and nothing is
+  stored: an old disk with names in Latin-1 is an error per file, not two
+  files that become one.
 - **A quota holds**: a file that grows is checked a mebibyte ahead, and once
   more when it is closed — beyond the quota it is `Failure`, and the file
   stays as it was.
